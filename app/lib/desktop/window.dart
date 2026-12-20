@@ -127,6 +127,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   bool _softwareRender = false;
   bool _switchingRenderMode = false;
   Locale? _trayLocale;
+  Brightness? _syncedBrightness;
   bool _quitting = false;
   Timer? _saveBounds;
   SharedPreferences? _prefs;
@@ -235,6 +236,20 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   bool get _isWindows => debugIsWindows ?? Platform.isWindows;
   bool get _isLinux => debugIsLinux ?? Platform.isLinux;
 
+  /// Whether this window is running on Linux (overridable in tests via [debugIsLinux]).
+  bool get isLinux => _isLinux;
+
+  /// Matches native GTK3 chrome (AppIndicator tray menu, file chooser dialogs) to the app theme on Linux.
+  Future<void> syncBrightness(Brightness brightness) async {
+    if (!_isLinux || _syncedBrightness == brightness) return;
+    _syncedBrightness = brightness;
+    try {
+      await windowManager.setBrightness(brightness);
+    } on Object {
+      // Tests and older runners without setBrightness keep running silently.
+    }
+  }
+
   Future<bool> setAutoStart(bool value) async {
     if (_isWindows) {
       try {
@@ -305,7 +320,8 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
   Widget dragArea({required Widget child}) => isDesktop ? DragToMoveArea(child: child) : child;
 
   /// Edges and corners that resize a window drawn without a frame.
-  Widget resizeArea({required Widget child}) => isDesktop ? DragToResizeArea(child: child) : child;
+  Widget resizeArea({required Widget child, double resizeEdgeSize = 5}) =>
+      isDesktop ? DragToResizeArea(resizeEdgeSize: resizeEdgeSize, child: child) : child;
 
   @override
   void minimize() => unawaited(windowManager.minimize());
@@ -585,6 +601,7 @@ class DesktopWindow with WindowListener, TrayListener implements WindowControls 
     _softwareRender = false;
     _switchingRenderMode = false;
     _trayLocale = null;
+    _syncedBrightness = null;
     _quitting = false;
     closeToTray.value = true;
     autoStart.value = false;

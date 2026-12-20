@@ -49,6 +49,7 @@ const _linuxRunnable = {
 
 typedef DesktopOpenCommand = ({String executable, List<String> arguments});
 typedef DesktopProcessRunner = Future<ProcessResult> Function(String executable, List<String> arguments);
+typedef DesktopFileStat = Future<FileStat> Function(String path);
 
 @visibleForTesting
 String? debugFilesOperatingSystem;
@@ -63,11 +64,15 @@ Future<Directory?> Function()? debugDownloadsDirectory;
 DesktopProcessRunner? debugProcessRunner;
 
 @visibleForTesting
+DesktopFileStat? debugFileStat;
+
+@visibleForTesting
 void debugResetFilesChannel() {
   debugFilesOperatingSystem = null;
   debugFilesEnvironment = null;
   debugDownloadsDirectory = null;
   debugProcessRunner = null;
+  debugFileStat = null;
 }
 
 String _extension(String path) {
@@ -84,7 +89,7 @@ String _parentDirectory(String path) {
 }
 
 @visibleForTesting
-DesktopOpenCommand desktopOpenCommand(String path, {String? operatingSystem}) {
+DesktopOpenCommand desktopOpenCommand(String path, {String? operatingSystem, bool isExecutable = false}) {
   final os = operatingSystem ?? Platform.operatingSystem;
   final ext = _extension(path);
   if (os == 'windows') {
@@ -99,7 +104,8 @@ DesktopOpenCommand desktopOpenCommand(String path, {String? operatingSystem}) {
     }
     return (executable: 'open', arguments: [path]);
   }
-  if (_linuxRunnable.contains(ext)) {
+  // Only treat executable-bit files as runnable when extensionless so NTFS/FAT mounts (0755) never hijack documents.
+  if (_linuxRunnable.contains(ext) || (ext.isEmpty && isExecutable)) {
     return (executable: 'xdg-open', arguments: [_parentDirectory(path)]);
   }
   return (executable: 'xdg-open', arguments: [path]);
@@ -134,7 +140,12 @@ Future<Object?> handleFilesChannel(String method, Object? arguments) async {
     case 'open':
       final path = args['path'] as String;
       final os = debugFilesOperatingSystem ?? Platform.operatingSystem;
-      final cmd = desktopOpenCommand(path, operatingSystem: os);
+      var isExecutable = false;
+      if (os == 'linux' && _extension(path).isEmpty) {
+        final stat = await (debugFileStat ?? FileStat.stat)(path);
+        isExecutable = stat.type == FileSystemEntityType.file && (stat.mode & 0x49) != 0;
+      }
+      final cmd = desktopOpenCommand(path, operatingSystem: os, isExecutable: isExecutable);
       final run = debugProcessRunner ?? Process.run;
       try {
         final result = await run(cmd.executable, cmd.arguments);

@@ -1,8 +1,12 @@
-// Linux desktop Dart adaptation unit tests:
+// Linux desktop Dart adaptation unit & widget tests:
 // - Tray icon asset selection and Linux tray_manager lifecycle (without unsupported setToolTip)
+// - GTK3 brightness sync deduplication, Linux-only guard, and error resilience
 // - XDG autostart desktop-entry path, escaping, read/write/delete, and failure honesty
-// - Linux `dsh/files` open command selection (`xdg-open`, folder fallback for runnables) and
-//   `saveToDownloads` separator + null Downloads directory fallback
+// - Linux `dsh/files` open command selection (`xdg-open`, folder fallback for runnables &
+//   extensionless executables) and `saveToDownloads` separator + null Downloads fallback
+// - Frameless Linux window 1px hairline, 5px edge resize handles, maximize toggle, and state preservation
+// - First-run Step 2/4 auto-update gating when appUpdateProvider.checkable is false
+// - Linux font fallback chain (CJK + distro Latin sans + Noto Color Emoji) and InterfacePage sounds gating
 // - Graceful Linux degradation for Windows-only desktop capabilities
 
 import 'dart:io';
@@ -10,12 +14,28 @@ import 'dart:io';
 import 'package:dsh_app/desktop/channels.dart';
 import 'package:dsh_app/desktop/clipboard_attachments.dart';
 import 'package:dsh_app/desktop/native/files_channel.dart';
+import 'package:dsh_app/desktop/platform.dart';
+import 'package:dsh_app/desktop/ui/desktop_frame.dart';
+import 'package:dsh_app/desktop/ui/first_run_steps.dart';
+import 'package:dsh_app/desktop/ui/window_controls.dart';
 import 'package:dsh_app/desktop/window.dart';
 import 'package:dsh_app/desktop/windows_firewall.dart';
 import 'package:dsh_app/l10n/l10n.dart';
+import 'package:dsh_app/state/android_features.dart' show operatingSystemProvider;
+import 'package:dsh_app/state/update_state.dart';
+import 'package:dsh_app/ui/settings/interface_page.dart';
+import 'package:dsh_app/ui/theme/theme.dart';
+import 'package:dsh_app/update/version.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:window_manager/window_manager.dart' show DragToResizeArea;
+
+import '../chat/support/harness.dart' show testTheme;
+import 'support.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -275,6 +295,68 @@ void main() {
       await expectLater(handleFilesChannel('open', {'path': r'C:\notes.md'}), completes);
     });
 
+    test('desktopOpenCommand opens parent folder for extensionless Linux executables only', () {
+      final elf = desktopOpenCommand('/home/alice/bin/mytool', operatingSystem: 'linux', isExecutable: true);
+      expect(elf.executable, 'xdg-open');
+      expect(elf.arguments, ['/home/alice/bin']);
+
+      final rootElf = desktopOpenCommand('/mytool', operatingSystem: 'linux', isExecutable: true);
+      expect(rootElf.executable, 'xdg-open');
+      expect(rootElf.arguments, ['/']);
+
+      // Extensionless non-executable opens normally.
+      final readme = desktopOpenCommand('/home/alice/README', operatingSystem: 'linux', isExecutable: false);
+      expect(readme.executable, 'xdg-open');
+      expect(readme.arguments, ['/home/alice/README']);
+
+      // Files with non-runnable extensions (e.g. 0755 on FAT/NTFS mounts) must never be misclassified.
+      final ntfsPdf = desktopOpenCommand('/mnt/win/report.pdf', operatingSystem: 'linux', isExecutable: true);
+      expect(ntfsPdf.executable, 'xdg-open');
+      expect(ntfsPdf.arguments, ['/mnt/win/report.pdf']);
+    });
+
+    test('handleFilesChannel open stats extensionless Linux files and ignores directories and files with extensions', () async {
+      final calls = <({String exe, List<String> args})>[];
+      final statPaths = <String>[];
+      final stats = <String, FileStat>{
+        '/home/alice/bin/mytool': _FakeFileStat(FileSystemEntityType.file, 0x81ed), // 0100755
+        '/home/alice/bin/group-exec': _FakeFileStat(FileSystemEntityType.file, 0x81a8), // 0100650
+        '/home/alice/docs/README': _FakeFileStat(FileSystemEntityType.file, 0x81a4), // 0100644
+        '/home/alice/projects': _FakeFileStat(FileSystemEntityType.directory, 0x41ed), // 040755
+        '/mnt/win/photo.png': _FakeFileStat(FileSystemEntityType.file, 0x81ed), // 0100755 on FAT/NTFS
+      };
+      debugFilesOperatingSystem = 'linux';
+      debugFileStat = (path) async {
+        statPaths.add(path);
+        return stats[path] ?? _FakeFileStat(FileSystemEntityType.notFound, 0);
+      };
+      debugProcessRunner = (exe, args) async {
+        calls.add((exe: exe, args: args));
+        return ProcessResult(0, 0, '', '');
+      };
+
+      await handleFilesChannel('open', {'path': '/home/alice/bin/mytool'});
+      await handleFilesChannel('open', {'path': '/home/alice/bin/group-exec'});
+      await handleFilesChannel('open', {'path': '/home/alice/docs/README'});
+      await handleFilesChannel('open', {'path': '/home/alice/projects'});
+      await handleFilesChannel('open', {'path': '/mnt/win/photo.png'});
+
+      expect(calls.map((c) => c.args), [
+        ['/home/alice/bin'],
+        ['/home/alice/bin'],
+        ['/home/alice/docs/README'],
+        ['/home/alice/projects'],
+        ['/mnt/win/photo.png'],
+      ]);
+      // Files with extensions never need a stat probe.
+      expect(statPaths, [
+        '/home/alice/bin/mytool',
+        '/home/alice/bin/group-exec',
+        '/home/alice/docs/README',
+        '/home/alice/projects',
+      ]);
+    });
+
     test('resolveDesktopDownloadsFolder joins with pathSeparator and handles null Downloads directory', () {
       expect(
         resolveDesktopDownloadsFolder(
@@ -340,4 +422,465 @@ void main() {
       expect(await clipboard.readAttachment(), isA<DesktopClipboardNone>());
     });
   });
+
+  group('DesktopWindow.syncBrightness', () {
+    const wmChannel = MethodChannel('window_manager');
+    late List<MethodCall> wmCalls;
+
+    setUp(() {
+      DesktopWindow.instance.debugReset();
+      wmCalls = [];
+      messenger.setMockMethodCallHandler(wmChannel, (call) async {
+        wmCalls.add(call);
+        if (call.method == 'isFullScreen' || call.method == 'isMaximized' || call.method == 'isMinimized') {
+          return false;
+        }
+        return true;
+      });
+    });
+
+    tearDown(() {
+      DesktopWindow.instance.debugReset();
+      messenger.setMockMethodCallHandler(wmChannel, null);
+    });
+
+    test('calls setBrightness on Linux, deduplicates unchanged values, and resets on debugReset', () async {
+      DesktopWindow.instance.debugIsLinux = true;
+
+      await DesktopWindow.instance.syncBrightness(Brightness.dark);
+      await DesktopWindow.instance.syncBrightness(Brightness.dark);
+      expect(wmCalls.map((c) => (c.method, (c.arguments! as Map)['brightness'])), [('setBrightness', 'dark')]);
+
+      await DesktopWindow.instance.syncBrightness(Brightness.light);
+      await DesktopWindow.instance.syncBrightness(Brightness.light);
+      expect(wmCalls.map((c) => (c.method, (c.arguments! as Map)['brightness'])), [
+        ('setBrightness', 'dark'),
+        ('setBrightness', 'light'),
+      ]);
+
+      // Reset clears the cached brightness so the next sync sends again.
+      DesktopWindow.instance.debugReset();
+      DesktopWindow.instance.debugIsLinux = true;
+      await DesktopWindow.instance.syncBrightness(Brightness.light);
+      expect(wmCalls, hasLength(3));
+    });
+
+    test('does nothing off Linux and swallows channel errors without throwing', () async {
+      DesktopWindow.instance.debugIsLinux = false;
+      await DesktopWindow.instance.syncBrightness(Brightness.dark);
+      expect(wmCalls, isEmpty);
+
+      DesktopWindow.instance.debugIsLinux = true;
+      messenger.setMockMethodCallHandler(wmChannel, (call) async {
+        wmCalls.add(call);
+        throw MissingPluginException('No implementation found for setBrightness');
+      });
+
+      await expectLater(DesktopWindow.instance.syncBrightness(Brightness.dark), completes);
+      await expectLater(DesktopWindow.instance.syncBrightness(Brightness.dark), completes);
+      expect(wmCalls, hasLength(1));
+    });
+  });
+
+  group('Linux frameless window chrome and brightness wiring', () {
+    const wmChannel = MethodChannel('window_manager');
+    late List<MethodCall> wmCalls;
+
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      AppLocale.use(AppLocale.zhCN);
+      DesktopWindow.instance.debugReset();
+      wmCalls = [];
+      messenger.setMockMethodCallHandler(wmChannel, (call) async {
+        wmCalls.add(call);
+        if (call.method == 'isFullScreen' || call.method == 'isMaximized' || call.method == 'isMinimized') {
+          return false;
+        }
+        return true;
+      });
+    });
+
+    tearDown(() {
+      DesktopWindow.instance.debugReset();
+      AppLocale.use(AppLocale.zhCN);
+      messenger.setMockMethodCallHandler(wmChannel, null);
+    });
+
+    testWidgets('shows 1px hairline and 5px DragToResizeArea on unmaximized Linux, hides on maximize without remounting', (
+      tester,
+    ) async {
+      useDesktop(tester, const Size(1180, 760));
+      DesktopWindow.instance.debugIsLinux = true;
+      final window = _FakeWindowControls();
+      final themeMode = ValueNotifier<ThemeMode>(ThemeMode.light);
+      addTearDown(window.maximized.dispose);
+      addTearDown(themeMode.dispose);
+
+      var inits = 0;
+      var taps = 0;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ...desktopOverrides(),
+            windowControlsProvider.overrideWithValue(window),
+          ],
+          child: ValueListenableBuilder<ThemeMode>(
+            valueListenable: themeMode,
+            builder: (context, mode, _) => MaterialApp(
+              theme: testTheme(Brightness.light),
+              darkTheme: testTheme(Brightness.dark),
+              themeMode: mode,
+              locale: AppLocale.zhCN,
+              supportedLocales: AppLocale.supported,
+              localizationsDelegates: const [L10n.delegate, ...GlobalMaterialLocalizations.delegates],
+              home: Scaffold(
+                body: DesktopFrame(
+                  chat: _StatefulTapProbe(
+                    onInit: () => inits++,
+                    onTap: () => taps++,
+                  ),
+                  panel: null,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Brightness synced on initial build.
+      expect(
+        wmCalls.where((c) => c.method == 'setBrightness').map((c) => (c.arguments! as Map)['brightness']).toList(),
+        ['light'],
+      );
+
+      // Unmaximized Linux renders DragToResizeArea(resizeEdgeSize: 5) and 1px hairline overlay.
+      final resizeFinder = find.byType(DragToResizeArea);
+      expect(resizeFinder, findsOneWidget);
+      expect(tester.widget<DragToResizeArea>(resizeFinder).resizeEdgeSize, 5.0);
+
+      final hairlineFinder = find.byKey(const ValueKey('linux-window-hairline'));
+      expect(hairlineFinder, findsOneWidget);
+      final hairlineBox = tester.widget<DecoratedBox>(hairlineFinder);
+      final border = (hairlineBox.decoration as BoxDecoration).border! as Border;
+      expect(border.top.width, 1.0);
+      expect(border.top.color, DshSurfaces.of(tester.element(hairlineFinder)).chrome.hairline);
+
+      // Interior taps pass through DragToResizeArea & IgnorePointer hairline to the frame body.
+      await tester.tap(find.byKey(const ValueKey('linux-chrome-probe-button')));
+      await tester.pump();
+      expect(taps, 1);
+
+      // Dragging within the 5px left edge invokes windowManager.startResizing('left').
+      final leftDrag = await tester.startGesture(const Offset(2, 400));
+      await leftDrag.moveBy(const Offset(24, 0));
+      await leftDrag.up();
+      await tester.pump();
+      await tester.pump();
+      expect(
+        wmCalls.where((c) => c.method == 'startResizing').map((c) => (c.arguments! as Map)['resizeEdge']).toList(),
+        ['left'],
+      );
+
+      // Dragging within the 5px bottom-right corner invokes windowManager.startResizing('bottomRight').
+      final cornerDrag = await tester.startGesture(const Offset(1178, 758));
+      await cornerDrag.moveBy(const Offset(16, 16));
+      await cornerDrag.up();
+      await tester.pump();
+      await tester.pump();
+      expect(
+        wmCalls.where((c) => c.method == 'startResizing').map((c) => (c.arguments! as Map)['resizeEdge']).toList(),
+        ['left', 'bottomRight'],
+      );
+
+      // Maximizing removes both resize area and hairline without unmounting chat state.
+      window.maximized.value = true;
+      await tester.pump();
+      expect(find.byType(DragToResizeArea), findsNothing);
+      expect(find.byKey(const ValueKey('linux-window-hairline')), findsNothing);
+      expect(inits, 1);
+
+      // Restoring brings both back, still preserving chat state.
+      window.maximized.value = false;
+      await tester.pump();
+      expect(find.byType(DragToResizeArea), findsOneWidget);
+      expect(find.byKey(const ValueKey('linux-window-hairline')), findsOneWidget);
+      expect(inits, 1);
+
+      // Switching theme mode to dark syncs GTK3 brightness.
+      themeMode.value = ThemeMode.dark;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        wmCalls.where((c) => c.method == 'setBrightness').map((c) => (c.arguments! as Map)['brightness']).toList(),
+        ['light', 'dark'],
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('omits Linux resize area, hairline, and brightness sync off Linux or off desktop', (tester) async {
+      useDesktop(tester, const Size(1180, 760));
+      DesktopWindow.instance.debugIsLinux = false;
+
+      Widget buildFrame() => ProviderScope(
+        overrides: desktopOverrides(),
+        child: MaterialApp(
+          theme: testTheme(Brightness.light),
+          locale: AppLocale.zhCN,
+          supportedLocales: AppLocale.supported,
+          localizationsDelegates: const [L10n.delegate, ...GlobalMaterialLocalizations.delegates],
+          home: const Scaffold(
+            body: DesktopFrame(chat: SizedBox.expand(), panel: null),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildFrame());
+      await tester.pump();
+      expect(find.byType(DragToResizeArea), findsNothing);
+      expect(find.byKey(const ValueKey('linux-window-hairline')), findsNothing);
+      expect(wmCalls.where((c) => c.method == 'setBrightness'), isEmpty);
+
+      // Even if debugIsLinux is true, phone tests (debugDesktop = false) draw no Linux chrome or sync.
+      DesktopWindow.instance.debugIsLinux = true;
+      debugDesktop = false;
+      await tester.pumpWidget(buildFrame());
+      await tester.pump();
+      expect(find.byType(DragToResizeArea), findsNothing);
+      expect(find.byKey(const ValueKey('linux-window-hairline')), findsNothing);
+      expect(wmCalls.where((c) => c.method == 'setBrightness'), isEmpty);
+    });
+  });
+
+  group('First-run auto-update gating on Linux', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      AppLocale.use(AppLocale.zhCN);
+      DesktopWindow.instance.debugReset();
+    });
+
+    tearDown(() {
+      DesktopWindow.instance.debugReset();
+      AppLocale.use(AppLocale.zhCN);
+    });
+
+    Widget wrapStep(Widget step, AppUpdateState updateState) => ProviderScope(
+      overrides: [
+        ...desktopOverrides(),
+        appUpdateProvider.overrideWith(() => _FixedUpdateController(updateState)),
+      ],
+      child: MaterialApp(
+        theme: testTheme(Brightness.light),
+        locale: AppLocale.zhCN,
+        supportedLocales: AppLocale.supported,
+        localizationsDelegates: const [L10n.delegate, ...GlobalMaterialLocalizations.delegates],
+        home: Scaffold(body: SingleChildScrollView(child: step)),
+      ),
+    );
+
+    testWidgets('hides Step 2 auto-update toggle and Step 4 receipt entry when updates are not checkable', (
+      tester,
+    ) async {
+      useDesktop(tester, const Size(1180, 760));
+      const linuxUpdateState = AppUpdateState(
+        loaded: true,
+        installable: false,
+        noticeOnly: false,
+        autoCheck: true,
+        current: AppVersion(2, 1, 1),
+      );
+
+      await tester.pumpWidget(wrapStep(DesktopSetupPrefsStep(onBack: () {}, onNext: () {}), linuxUpdateState));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('wizard-auto-start')), findsOneWidget);
+      expect(find.byKey(const ValueKey('wizard-close-to-tray')), findsOneWidget);
+      expect(find.byKey(const ValueKey('wizard-auto-update')), findsNothing);
+      expect(find.byType(Divider), findsOneWidget);
+
+      await tester.pumpWidget(
+        wrapStep(DesktopSetupReadyStep(phone: null, onBack: () {}, onStart: () {}), linuxUpdateState),
+      );
+      await tester.pump();
+      expect(find.textContaining('自动检查桌面端更新'), findsNothing);
+    });
+
+    testWidgets('keeps Step 2 auto-update toggle and Step 4 receipt entry when updates are checkable', (tester) async {
+      useDesktop(tester, const Size(1180, 760));
+      const windowsUpdateState = AppUpdateState(
+        loaded: true,
+        installable: true,
+        desktopInstaller: true,
+        autoCheck: true,
+        current: AppVersion(2, 1, 1),
+      );
+
+      await tester.pumpWidget(wrapStep(DesktopSetupPrefsStep(onBack: () {}, onNext: () {}), windowsUpdateState));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('wizard-auto-update')), findsOneWidget);
+      expect(find.byType(Divider), findsNWidgets(2));
+
+      await tester.pumpWidget(
+        wrapStep(DesktopSetupReadyStep(phone: null, onBack: () {}, onStart: () {}), windowsUpdateState),
+      );
+      await tester.pump();
+      expect(find.textContaining('自动检查桌面端更新'), findsOneWidget);
+    });
+  });
+
+  group('Linux font fallback chain', () {
+    test('AppType.desktopFallback includes CJK, distro Latin sans, and Noto Color Emoji across Linux locales', () {
+      final zh = AppType.desktopFallback('linux', locale: AppLocale.zhCN)!;
+      expect(
+        zh,
+        containsAllInOrder([
+          'Noto Sans CJK SC',
+          'Noto Sans SC',
+          'Source Han Sans SC',
+          'WenQuanYi Micro Hei',
+          'Noto Sans',
+          'Ubuntu',
+          'Adwaita Sans',
+          'Cantarell',
+          'Noto Color Emoji',
+        ]),
+      );
+
+      for (final locale in [AppLocale.en, AppLocale.ja, AppLocale.ko, AppLocale.ru, AppLocale.es]) {
+        final chain = AppType.desktopFallback('linux', locale: locale)!;
+        expect(chain, containsAll(['Noto Sans', 'Ubuntu', 'Adwaita Sans', 'Cantarell', 'Noto Color Emoji']));
+      }
+      expect(AppType.desktopFallback('linux', locale: AppLocale.ja), contains('Noto Sans CJK JP'));
+      expect(AppType.desktopFallback('linux', locale: AppLocale.ko), contains('Noto Sans CJK KR'));
+    });
+  });
+
+  group('InterfacePage Linux desktop sounds gating', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      AppLocale.use(AppLocale.zhCN);
+    });
+
+    tearDown(() => AppLocale.use(AppLocale.zhCN));
+
+    Widget wrapInterface(String os) => ProviderScope(
+      overrides: [
+        ...desktopOverrides(),
+        operatingSystemProvider.overrideWithValue(os),
+      ],
+      child: MaterialApp(
+        theme: testTheme(Brightness.light),
+        locale: AppLocale.zhCN,
+        supportedLocales: AppLocale.supported,
+        localizationsDelegates: const [L10n.delegate, ...GlobalMaterialLocalizations.delegates],
+        home: const InterfacePage(),
+      ),
+    );
+
+    testWidgets('hides dead Sounds section on Linux desktop while preserving Windows desktop and mobile behavior', (
+      tester,
+    ) async {
+      useDesktop(tester, const Size(1180, 1400));
+
+      await tester.pumpWidget(wrapInterface('linux'));
+      await tester.pump();
+      expect(find.text('按 Enter 发送'), findsOneWidget);
+      expect(find.text('声音'), findsNothing);
+      expect(find.text('界面音效'), findsNothing);
+      expect(find.text('启动音效'), findsNothing);
+
+      await tester.pumpWidget(wrapInterface('windows'));
+      await tester.pump();
+      expect(find.text('声音'), findsOneWidget);
+      expect(find.text('界面音效'), findsOneWidget);
+
+      // Mobile tests running on Linux CI (debugDesktop = false) keep sounds visible.
+      debugDesktop = false;
+      await tester.pumpWidget(wrapInterface('linux'));
+      await tester.pump();
+      expect(find.text('声音与触感'), findsOneWidget);
+      expect(find.text('界面音效'), findsOneWidget);
+    });
+  });
+}
+
+class _FakeFileStat implements FileStat {
+  _FakeFileStat(this.type, this.mode);
+
+  @override
+  final FileSystemEntityType type;
+
+  @override
+  final int mode;
+
+  @override
+  DateTime get accessed => DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  DateTime get changed => DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  DateTime get modified => DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  int get size => 0;
+
+  @override
+  String modeString() => '';
+}
+
+class _FakeWindowControls implements WindowControls {
+  @override
+  final ValueNotifier<bool> maximized = ValueNotifier(false);
+
+  @override
+  bool get drawsKeys => true;
+
+  @override
+  void minimize() {}
+
+  @override
+  void toggleMaximize() => maximized.value = !maximized.value;
+
+  @override
+  void close() {}
+
+  @override
+  void startDragging() {}
+}
+
+class _FixedUpdateController extends AppUpdateController {
+  _FixedUpdateController(this._state);
+  final AppUpdateState _state;
+
+  @override
+  AppUpdateState build() => _state;
+}
+
+class _StatefulTapProbe extends StatefulWidget {
+  const _StatefulTapProbe({required this.onInit, required this.onTap});
+
+  final VoidCallback onInit;
+  final VoidCallback onTap;
+
+  @override
+  State<_StatefulTapProbe> createState() => _StatefulTapProbeState();
+}
+
+class _StatefulTapProbeState extends State<_StatefulTapProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: TextButton(
+      key: const ValueKey('linux-chrome-probe-button'),
+      onPressed: widget.onTap,
+      child: const Text('probe'),
+    ),
+  );
 }
