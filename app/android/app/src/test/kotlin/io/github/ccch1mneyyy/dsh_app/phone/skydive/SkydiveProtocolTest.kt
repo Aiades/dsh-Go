@@ -1,10 +1,12 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
-import com.sun.net.httpserver.HttpServer
 import io.github.ccch1mneyyy.dsh_app.phone.Json
 import org.junit.Assert.*
 import org.junit.Test
-import java.net.InetSocketAddress
+import java.io.BufferedInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.util.concurrent.atomic.AtomicReference
 
 class SkydiveProtocolTest {
@@ -100,22 +102,65 @@ class SkydiveProtocolTest {
             ),
         )
 
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/realtime/sd") { ex ->
-            capturedMethod.set(ex.requestMethod)
-            val headers = linkedMapOf<String, String>()
-            for ((k, v) in ex.requestHeaders) {
-                headers[k.lowercase()] = v.firstOrNull().orEmpty()
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: SocketException) {
+                    break
+                }
+                sock.use { client ->
+                    client.soTimeout = 5_000
+                    val input = BufferedInputStream(client.getInputStream())
+                    fun readLineCrLf(): String? {
+                        val sb = StringBuilder()
+                        while (true) {
+                            val b = input.read()
+                            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+                            if (b == '\n'.code) break
+                            if (b != '\r'.code) sb.append(b.toChar())
+                        }
+                        return sb.toString()
+                    }
+                    val reqLine = readLineCrLf() ?: return@use
+                    capturedMethod.set(reqLine.substringBefore(' '))
+                    val headers = linkedMapOf<String, String>()
+                    var contentLength = 0
+                    while (true) {
+                        val line = readLineCrLf()
+                        if (line.isNullOrEmpty()) break
+                        val idx = line.indexOf(':')
+                        if (idx > 0) {
+                            val k = line.substring(0, idx).trim().lowercase()
+                            val v = line.substring(idx + 1).trim()
+                            headers[k] = v
+                            if (k == "content-length") contentLength = v.toIntOrNull() ?: 0
+                        }
+                    }
+                    capturedHeaders.set(headers)
+                    var remaining = contentLength
+                    val sink = ByteArray(1024)
+                    while (remaining > 0) {
+                        val n = input.read(sink, 0, minOf(sink.size, remaining))
+                        if (n <= 0) break
+                        remaining -= n
+                    }
+                    val code = statusToReturn.get()
+                    val outBytes = bodyToReturn.get().toByteArray(Charsets.UTF_8)
+                    val out = client.getOutputStream()
+                    val head = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${outBytes.size}\r\nConnection: close\r\n\r\n"
+                    out.write(head.toByteArray(Charsets.US_ASCII))
+                    out.write(outBytes)
+                    out.flush()
+                }
             }
-            capturedHeaders.set(headers)
-            ex.requestBody.readBytes()
-            val outBytes = bodyToReturn.get().toByteArray(Charsets.UTF_8)
-            ex.sendResponseHeaders(statusToReturn.get(), outBytes.size.toLong())
-            ex.responseBody.use { it.write(outBytes) }
+        }.apply {
+            isDaemon = true
+            start()
         }
-        server.start()
         try {
-            val url = "http://127.0.0.1:${server.address.port}/realtime/sd"
+            val url = "http://127.0.0.1:${server.localPort}/realtime/sd"
             val creds = SkydiveCredentials(accessToken = "tok-xyz", accountId = "acct-999")
             val resp = SkydiveHandshakeClient.createSession(creds, "v=0\r\n", SkydiveSessionConfig(), sdUrl = url)
             assertEquals("sess_abc", resp.sessionId)
@@ -175,7 +220,8 @@ class SkydiveProtocolTest {
                 SkydiveHandshakeClient.createSession(creds, "v=0\r\n", SkydiveSessionConfig(), sdUrl = url)
             }
         } finally {
-            server.stop(0)
+            server.close()
+            serverThread.join(2_000)
         }
     }
 
