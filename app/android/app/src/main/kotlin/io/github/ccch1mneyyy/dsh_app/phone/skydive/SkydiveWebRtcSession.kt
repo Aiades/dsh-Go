@@ -72,6 +72,9 @@ class SkydiveWebRtcSession(
     private val dcOpenNotified = AtomicBoolean(false)
     private val dcClosedNotified = AtomicBoolean(false)
     private val emitLock = Any()
+    // Disjoint from emitLock and never taken on signaling_thread; serializes audio/playout
+    // calls against native disposal and audio focus teardown.
+    private val audioControlLock = Any()
 
     private val packer = H264AnnexBPacker()
     private val latestFrame = AtomicReference<PackedFrame?>(null)
@@ -153,6 +156,7 @@ class SkydiveWebRtcSession(
             SilentAudioDeviceFactory.ensureWebRtcInitialized(appContext)
             if (voiceEnabled) {
                 requestVoiceAudioFocus()
+                check(!closed.get()) { "SkydiveWebRtcSession closed during audio focus setup" }
             }
             val adm = if (voiceEnabled) {
                 SilentAudioDeviceFactory.createVoiceAudioDeviceModule(
@@ -168,11 +172,16 @@ class SkydiveWebRtcSession(
             } else {
                 SilentAudioDeviceFactory.createSilentAudioDeviceModule(appContext)
             }
+            audioDeviceModule = adm
+            check(!closed.get()) { "SkydiveWebRtcSession closed during ADM setup" }
+
             val encFactory = PassthroughH264EncoderFactory {
                 if (!closed.get()) {
                     listener.onKeyFrameRequested()
                 }
             }
+            encoderFactory = encFactory
+
             val pcf = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(adm)
                 .setAudioEncoderFactoryFactory(BuiltinAudioEncoderFactoryFactory())
@@ -180,10 +189,8 @@ class SkydiveWebRtcSession(
                 .setVideoEncoderFactory(encFactory)
                 .setVideoDecoderFactory(EmptyVideoDecoderFactory)
                 .createPeerConnectionFactory()
-
-            audioDeviceModule = adm
-            encoderFactory = encFactory
             factory = pcf
+            check(!closed.get()) { "SkydiveWebRtcSession closed during factory setup" }
 
             val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -194,6 +201,7 @@ class SkydiveWebRtcSession(
             val pc = pcf.createPeerConnection(rtcConfig, pcObserver)
                 ?: throw IllegalStateException("PeerConnectionFactory.createPeerConnection returned null")
             peerConnection = pc
+            check(!closed.get()) { "SkydiveWebRtcSession closed during PeerConnection setup" }
             // In silent mode keep remote audio drained without opening AudioTrack; in voice mode honor voicePlayback.
             pc.setAudioPlayout(if (voiceEnabled) voicePlayback else false)
 
@@ -247,9 +255,13 @@ class SkydiveWebRtcSession(
             }
 
             val rawOffer = pc.localDescription?.description ?: offer.description
+            check(!closed.get()) { "SkydiveWebRtcSession closed during ICE gathering" }
             return filterLinkLocalCandidates(rawOffer)
         } catch (t: Throwable) {
-            close()
+            closed.set(true)
+            connected.set(false)
+            iceGatheringLatch.countDown()
+            disposeRemainingResources()
             throw t
         }
     }
@@ -352,56 +364,65 @@ class SkydiveWebRtcSession(
      * Toggles microphone mute without disabling the audio track so Skydive continues receiving
      * its required 20ms Opus silence keepalive frames.
      */
-    fun setMicMuted(muted: Boolean): Boolean {
-        val adm = synchronized(emitLock) {
-            if (closed.get() || !voiceEnabledFlag) return false
-            micMutedFlag = muted
-            audioDeviceModule
-        } ?: return false
-        return runCatching { adm.setMicrophoneMute(muted) }.isSuccess
+    fun setMicMuted(muted: Boolean): Boolean = synchronized(audioControlLock) {
+        if (closed.get() || !voiceEnabledFlag) return false
+        val adm = audioDeviceModule ?: return false
+        val ok = runCatching { adm.setMicrophoneMute(muted) }.isSuccess
+        if (ok) micMutedFlag = muted
+        ok
     }
 
     /**
      * Toggles remote model voice playout (speaker mute + PeerConnection audio playout).
      */
-    fun setSpeakerMuted(muted: Boolean): Boolean {
-        val pair = synchronized(emitLock) {
-            if (closed.get() || !voiceEnabledFlag) return false
-            speakerMutedFlag = muted
-            audioDeviceModule to peerConnection
-        }
-        val (adm, pc) = pair
+    fun setSpeakerMuted(muted: Boolean): Boolean = synchronized(audioControlLock) {
+        if (closed.get() || !voiceEnabledFlag) return false
+        val adm = audioDeviceModule
+        val pc = peerConnection
         if (adm == null && pc == null) return false
         val admOk = adm == null || runCatching { adm.setSpeakerMute(muted) }.isSuccess
         val pcOk = pc == null || runCatching { pc.setAudioPlayout(!muted) }.isSuccess
-        return admOk && pcOk
+        if (admOk && pcOk) speakerMutedFlag = muted
+        admOk && pcOk
     }
 
     private fun requestVoiceAudioFocus() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val am = appContext.getSystemService(AudioManager::class.java) ?: return
-        audioManager = am
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            .setOnAudioFocusChangeListener { /* Keep live Skydive session alive across transient prompts. */ }
-            .build()
-        if (runCatching { am.requestAudioFocus(request) }.getOrNull() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            audioFocusRequest = request
-        } else {
-            runCatching { am.abandonAudioFocusRequest(request) }
+        synchronized(audioControlLock) {
+            if (closed.get()) return
+            val am = appContext.getSystemService(AudioManager::class.java) ?: return
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener { /* Keep live Skydive session alive across transient prompts. */ }
+                .build()
+            val granted = runCatching { am.requestAudioFocus(request) }.getOrNull() ==
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (granted && !closed.get()) {
+                audioManager = am
+                audioFocusRequest = request
+            } else {
+                runCatching { am.abandonAudioFocusRequest(request) }
+            }
         }
     }
 
     fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        closed.set(true)
         connected.set(false)
         iceGatheringLatch.countDown()
+        disposeRemainingResources()
+    }
 
+    /**
+     * Idempotently detaches and releases all native handles and audio focus. Safe to call even if
+     * a concurrent close() raced with createGatheredOfferSdp() allocating late resources.
+     */
+    private fun disposeRemainingResources() {
         var keepaliveToStop: ScheduledExecutorService? = null
         var dcToClose: DataChannel? = null
         var pcToClose: PeerConnection? = null
@@ -412,8 +433,6 @@ class SkydiveWebRtcSession(
         var encFactory: PassthroughH264EncoderFactory? = null
         var adm: JavaAudioDeviceModule? = null
         var pcFactory: PeerConnectionFactory? = null
-        var focusToAbandon: AudioFocusRequest? = null
-        var amToAbandon: AudioManager? = null
 
         synchronized(emitLock) {
             keepaliveToStop = keepaliveExecutor
@@ -446,37 +465,40 @@ class SkydiveWebRtcSession(
             pcFactory = factory
             factory = null
 
-            focusToAbandon = audioFocusRequest
-            audioFocusRequest = null
-            amToAbandon = audioManager
-            audioManager = null
-
             latestFrame.set(null)
             packer.reset()
         }
 
         // Dispose native libwebrtc objects outside emitLock so signaling_thread callbacks
-        // (onConnectionChange / onStateChange -> onTransportConnected) cannot ABBA-deadlock.
+        // (onConnectionChange / onStateChange -> onTransportConnected) cannot ABBA-deadlock,
+        // while serializing against setMicMuted/setSpeakerMuted/requestVoiceAudioFocus via audioControlLock.
         runCatching { keepaliveToStop?.shutdownNow() }
 
-        dcToClose?.let { dc ->
-            runCatching { dc.unregisterObserver() }
-            runCatching { dc.close() }
-            runCatching { dc.dispose() }
-        }
-        pcToClose?.let { pc ->
-            runCatching { pc.close() }
-            runCatching { pc.dispose() }
-        }
-        vTrack?.let { runCatching { it.dispose() } }
-        vSource?.let { runCatching { it.dispose() } }
-        aTrack?.let { runCatching { it.dispose() } }
-        aSource?.let { runCatching { it.dispose() } }
-        encFactory?.let { runCatching { it.releaseResources() } }
-        adm?.let { runCatching { it.release() } }
-        pcFactory?.let { runCatching { it.dispose() } }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusToAbandon != null) {
-            runCatching { amToAbandon?.abandonAudioFocusRequest(focusToAbandon!!) }
+        synchronized(audioControlLock) {
+            dcToClose?.let { dc ->
+                runCatching { dc.unregisterObserver() }
+                runCatching { dc.close() }
+                runCatching { dc.dispose() }
+            }
+            pcToClose?.let { pc ->
+                runCatching { pc.close() }
+                runCatching { pc.dispose() }
+            }
+            vTrack?.let { runCatching { it.dispose() } }
+            vSource?.let { runCatching { it.dispose() } }
+            aTrack?.let { runCatching { it.dispose() } }
+            aSource?.let { runCatching { it.dispose() } }
+            encFactory?.let { runCatching { it.releaseResources() } }
+            adm?.let { runCatching { it.release() } }
+            pcFactory?.let { runCatching { it.dispose() } }
+
+            val focusToAbandon = audioFocusRequest
+            val amToAbandon = audioManager
+            audioFocusRequest = null
+            audioManager = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusToAbandon != null) {
+                runCatching { amToAbandon?.abandonAudioFocusRequest(focusToAbandon) }
+            }
         }
     }
 

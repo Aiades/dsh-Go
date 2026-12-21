@@ -73,6 +73,7 @@ class SkydiveState {
     this.uiContext = true,
     this.voiceEnabled = false,
     this.voicePlayback = true,
+    this.activeVoiceEnabled = false,
     this.micMuted = false,
     this.speakerMuted = false,
     this.micPermissionBlocked = false,
@@ -105,6 +106,7 @@ class SkydiveState {
   final bool uiContext;
   final bool voiceEnabled;
   final bool voicePlayback;
+  final bool activeVoiceEnabled;
   final bool micMuted;
   final bool speakerMuted;
   final bool micPermissionBlocked;
@@ -138,6 +140,7 @@ class SkydiveState {
     bool? uiContext,
     bool? voiceEnabled,
     bool? voicePlayback,
+    bool? activeVoiceEnabled,
     bool? micMuted,
     bool? speakerMuted,
     bool? micPermissionBlocked,
@@ -168,6 +171,7 @@ class SkydiveState {
     uiContext: uiContext ?? this.uiContext,
     voiceEnabled: voiceEnabled ?? this.voiceEnabled,
     voicePlayback: voicePlayback ?? this.voicePlayback,
+    activeVoiceEnabled: activeVoiceEnabled ?? this.activeVoiceEnabled,
     micMuted: micMuted ?? this.micMuted,
     speakerMuted: speakerMuted ?? this.speakerMuted,
     micPermissionBlocked: micPermissionBlocked ?? this.micPermissionBlocked,
@@ -277,12 +281,20 @@ class SkydiveController extends Notifier<SkydiveState> {
     await ensureLoaded();
     final native = await _channel.status();
     if (!ref.mounted) return;
+    final keepStarting = _startingSession;
     state = state.copyWith(
       nativeStatus: native,
-      sessionActive: native.active,
-      phase: native.active ? native.phase : (state.sessionActive ? 'idle' : state.phase),
-      micMuted: native.active ? native.micMuted : false,
-      speakerMuted: native.active ? native.speakerMuted : !state.voicePlayback,
+      sessionActive: keepStarting ? state.sessionActive : native.active,
+      phase: keepStarting
+          ? state.phase
+          : (native.active ? native.phase : (state.sessionActive ? 'idle' : state.phase)),
+      activeVoiceEnabled: keepStarting
+          ? state.activeVoiceEnabled
+          : (native.active ? native.voiceEnabled : false),
+      micMuted: keepStarting ? state.micMuted : (native.active ? native.micMuted : false),
+      speakerMuted: keepStarting
+          ? state.speakerMuted
+          : (native.active ? native.speakerMuted : !state.voicePlayback),
       micPermissionBlocked: native.micPermissionGranted ? false : state.micPermissionBlocked,
       voiceNotice: native.micPermissionGranted ? null : state.voiceNotice,
     );
@@ -304,6 +316,8 @@ class SkydiveController extends Notifier<SkydiveState> {
         state = state.copyWith(
           phase: phase,
           sessionActive: active,
+          activeVoiceEnabled: active ? state.activeVoiceEnabled : false,
+          micMuted: active ? state.micMuted : false,
           sessionId: sessionId ?? state.sessionId,
         );
       case SkydiveTelemetryEvent():
@@ -338,8 +352,9 @@ class SkydiveController extends Notifier<SkydiveState> {
           safetyAlert: event,
           phase: event.paused ? 'paused_safety' : state.phase,
         );
-      case SkydiveVoiceStateEvent(:final micMuted, :final speakerMuted):
+      case SkydiveVoiceStateEvent(:final voiceEnabled, :final micMuted, :final speakerMuted):
         state = state.copyWith(
+          activeVoiceEnabled: voiceEnabled,
           micMuted: micMuted,
           speakerMuted: speakerMuted,
         );
@@ -348,6 +363,7 @@ class SkydiveController extends Notifier<SkydiveState> {
       case SkydiveStoppedEvent(:final reason, :final topPackage):
         state = state.copyWith(
           sessionActive: false,
+          activeVoiceEnabled: false,
           phase: 'stopped',
           micMuted: false,
           speakerMuted: !state.voicePlayback,
@@ -521,6 +537,9 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   Future<VoicePermission> setVoiceEnabled(bool enabled) async {
+    if (state.sessionActive || _startingSession) {
+      return VoicePermission.granted;
+    }
     if (!enabled) {
       state = state.copyWith(
         voiceEnabled: false,
@@ -585,11 +604,9 @@ class SkydiveController extends Notifier<SkydiveState> {
   Future<void> openVoiceSettings() => ref.read(voiceBridgeProvider).openSettings();
 
   Future<void> setVoicePlayback(bool enabled) async {
+    if (state.sessionActive || _startingSession) return;
     state = state.copyWith(voicePlayback: enabled, speakerMuted: !enabled);
     await _savePref((prefs) => prefs.setBool(_prefVoicePlayback, enabled));
-    if (state.sessionActive && state.voiceEnabled) {
-      await _channel.setSpeakerMuted(!enabled);
-    }
   }
 
   Future<bool> setMicMuted(bool muted) async {
@@ -682,6 +699,7 @@ class SkydiveController extends Notifier<SkydiveState> {
         safetyAlert: null,
         phase: 'connecting',
         sessionActive: true,
+        activeVoiceEnabled: voiceLive,
         micMuted: false,
         speakerMuted: !state.voicePlayback,
       );
@@ -705,6 +723,7 @@ class SkydiveController extends Notifier<SkydiveState> {
         final needMic = res.errorCode == 'mic_permission_required';
         state = state.copyWith(
           sessionActive: false,
+          activeVoiceEnabled: false,
           phase: 'idle',
           micPermissionBlocked: needMic ? true : state.micPermissionBlocked,
           voiceNotice: needMic ? '需要麦克风权限才能开启原生实时语音控屏，请前往系统设置开启。' : state.voiceNotice,
@@ -712,11 +731,20 @@ class SkydiveController extends Notifier<SkydiveState> {
         );
         return false;
       }
-      state = state.copyWith(sessionId: res.sessionId ?? state.sessionId);
+      state = state.copyWith(
+        sessionActive: true,
+        activeVoiceEnabled: voiceLive,
+        sessionId: res.sessionId ?? state.sessionId,
+      );
       return true;
     } on SkydiveAuthException catch (e) {
       if (ref.mounted) {
-        state = state.copyWith(sessionActive: false, phase: 'idle', lastError: e.message);
+        state = state.copyWith(
+          sessionActive: false,
+          activeVoiceEnabled: false,
+          phase: 'idle',
+          lastError: e.message,
+        );
       }
       return false;
     } finally {
@@ -743,6 +771,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     if (ref.mounted) {
       state = state.copyWith(
         sessionActive: false,
+        activeVoiceEnabled: false,
         phase: 'stopped',
         micMuted: false,
         speakerMuted: !state.voicePlayback,

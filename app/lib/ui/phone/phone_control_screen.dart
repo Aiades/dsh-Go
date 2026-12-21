@@ -1226,13 +1226,14 @@ class _SkydiveEntryCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (creds, enabled, active, voiceEnabled) = ref.watch(
+    final (creds, enabled, active, voiceEnabled, activeVoice) = ref.watch(
       skydiveStateProvider.select(
-        (s) => (s.credentials, s.useAsExperimentalChannel, s.sessionActive, s.voiceEnabled),
+        (s) => (s.credentials, s.useAsExperimentalChannel, s.sessionActive, s.voiceEnabled, s.activeVoiceEnabled),
       ),
     );
+    final showVoiceIcon = active ? activeVoice : voiceEnabled;
     final subtitle = active
-        ? (voiceEnabled ? '实时语音控屏运行中 · 点击控制' : '实时会话运行中 · 点击查看与控制')
+        ? (activeVoice ? '实时语音控屏运行中 · 点击控制' : '实时会话运行中 · 点击查看与控制')
         : enabled && creds != null
         ? '${voiceEnabled ? '实时语音已就绪' : '已启用实验渠道'} · ${creds.email ?? creds.planLabel}'
         : creds != null
@@ -1249,7 +1250,7 @@ class _SkydiveEntryCard extends ConsumerWidget {
       children: [
         ListPageRow(
           key: const ValueKey('phone-skydive-entry'),
-          icon: voiceEnabled ? AppIcons.voice : AppIcons.running,
+          icon: showVoiceIcon ? AppIcons.voice : AppIcons.running,
           title: 'Skydive 实时视觉渠道（实验性）',
           subtitle: subtitle,
           trailing: StatusChip(tone: chipTone, label: chipLabel),

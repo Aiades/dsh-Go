@@ -85,61 +85,63 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
   Future<void> _showAccountSheet() async {
     final action = await showAppSheet<_AccountAction>(
       context,
-      builder: (sheet) {
-        final creds = ref.read(skydiveStateProvider).credentials;
-        return SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const SheetHeader('ChatGPT 账号'),
-              if (creds != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(kSheetGutter + 4, 0, kSheetGutter + 4, 8),
-                  child: Text(
-                    '${creds.email ?? creds.accountId} · ${creds.planLabel}',
-                    style: Theme.of(sheet).textTheme.bodySmall?.copyWith(color: DshColors.of(sheet).textTertiary),
+      builder: (_) => Consumer(
+        builder: (sheet, sheetRef, _) {
+          final creds = sheetRef.watch(skydiveStateProvider.select((s) => s.credentials));
+          return SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SheetHeader('ChatGPT 账号'),
+                if (creds != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(kSheetGutter + 4, 0, kSheetGutter + 4, 8),
+                    child: Text(
+                      '${creds.email ?? creds.accountId} · ${creds.planLabel}',
+                      style: Theme.of(sheet).textTheme.bodySmall?.copyWith(color: DshColors.of(sheet).textTertiary),
+                    ),
                   ),
+                SheetGroup(
+                  children: [
+                    ListPageRow(
+                      icon: AppIcons.browser,
+                      title: '重新浏览器登录',
+                      subtitle: '通过本地回调刷新 OAuth 凭据',
+                      onTap: () => Navigator.pop(sheet, _AccountAction.browserLogin),
+                    ),
+                    ListPageRow(
+                      icon: AppIcons.paste,
+                      title: '粘贴回调链接',
+                      subtitle: '手动粘贴 localhost:1455 回调地址',
+                      onTap: () => Navigator.pop(sheet, _AccountAction.pasteCallback),
+                    ),
+                    ListPageRow(
+                      icon: AppIcons.copy,
+                      title: '复制授权链接',
+                      subtitle: '在自定义浏览器中打开登录',
+                      onTap: () => Navigator.pop(sheet, _AccountAction.copyAuthUrl),
+                    ),
+                  ],
                 ),
-              SheetGroup(
-                children: [
-                  ListPageRow(
-                    icon: AppIcons.browser,
-                    title: '重新浏览器登录',
-                    subtitle: '通过本地回调刷新 OAuth 凭据',
-                    onTap: () => Navigator.pop(sheet, _AccountAction.browserLogin),
-                  ),
-                  ListPageRow(
-                    icon: AppIcons.paste,
-                    title: '粘贴回调链接',
-                    subtitle: '手动粘贴 localhost:1455 回调地址',
-                    onTap: () => Navigator.pop(sheet, _AccountAction.pasteCallback),
-                  ),
-                  ListPageRow(
-                    icon: AppIcons.copy,
-                    title: '复制授权链接',
-                    subtitle: '在自定义浏览器中打开登录',
-                    onTap: () => Navigator.pop(sheet, _AccountAction.copyAuthUrl),
-                  ),
-                ],
-              ),
-              SheetGroup(
-                children: [
-                  ListPageRow(
-                    icon: AppIcons.logout,
-                    title: '退出登录',
-                    danger: true,
-                    chevron: false,
-                    onTap: () => Navigator.pop(sheet, _AccountAction.logout),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-            ],
-          ),
-        );
-      },
+                SheetGroup(
+                  children: [
+                    ListPageRow(
+                      icon: AppIcons.logout,
+                      title: '退出登录',
+                      danger: true,
+                      chevron: false,
+                      onTap: () => Navigator.pop(sheet, _AccountAction.logout),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+              ],
+            ),
+          );
+        },
+      ),
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -157,107 +159,16 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
 
   Future<void> _openPasteCallbackSheet() async {
     final session = _ctrl.ensurePendingSession();
-    final controller = TextEditingController();
-    String? errorText;
-    try {
-      final submitted = await showAppSheet<bool>(
-        context,
-        isScrollControlled: true,
-        builder: (sheet) => StatefulBuilder(
-          builder: (sheet, setSheetState) {
-            final viewInsets = MediaQuery.viewInsetsOf(sheet);
-            final colors = DshColors.of(sheet);
-            return SafeArea(
-              top: false,
-              child: Padding(
-                padding: EdgeInsets.only(bottom: viewInsets.bottom),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const SheetHeader('粘贴回调链接'),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: kSheetGutter),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Text(
-                            '在浏览器完成登录后，复制地址栏的 localhost:1455/auth/callback?... 链接粘贴到下方。',
-                            style: Theme.of(sheet).textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.5),
-                          ),
-                          const SizedBox(height: 12),
-                          _SoftField(
-                            controller: controller,
-                            hintText: 'http://localhost:1455/auth/callback?code=...&state=...',
-                            minLines: 2,
-                            maxLines: 4,
-                            onChanged: (_) {
-                              if (errorText != null) setSheetState(() => errorText = null);
-                            },
-                          ),
-                          if (errorText case final err?) ...[
-                            const SizedBox(height: 6),
-                            Text(err, style: Theme.of(sheet).textTheme.bodySmall?.copyWith(color: colors.danger)),
-                          ],
-                          const SizedBox(height: 12),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              FilledButton.tonalIcon(
-                                onPressed: () async {
-                                  final data = await Clipboard.getData(Clipboard.kTextPlain);
-                                  if (data?.text case final clip? when clip.isNotEmpty) {
-                                    controller.text = clip.trim();
-                                    setSheetState(() => errorText = null);
-                                  }
-                                },
-                                style: _capsuleButtonStyle(compact: true),
-                                icon: const Icon(AppIcons.paste, size: 16),
-                                label: const Text('从剪贴板粘贴'),
-                              ),
-                              FilledButton.tonalIcon(
-                                onPressed: () async {
-                                  await Clipboard.setData(ClipboardData(text: session.authorizeUrl));
-                                  if (sheet.mounted) showBriefNotice(sheet, '已复制授权链接');
-                                },
-                                style: _capsuleButtonStyle(compact: true),
-                                icon: const Icon(AppIcons.copy, size: 16),
-                                label: const Text('复制授权链接'),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 16),
-                          FilledButton(
-                            onPressed: () {
-                              if (controller.text.trim().isEmpty) {
-                                setSheetState(() => errorText = '请先粘贴回调链接');
-                                return;
-                              }
-                              Navigator.pop(sheet, true);
-                            },
-                            style: _capsuleButtonStyle(),
-                            child: const Text('完成登录'),
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
-      );
-      if (submitted == true && mounted) {
-        final ok = await _ctrl.completeManualCallback(controller.text);
-        if (mounted) {
-          showBriefNotice(context, ok ? 'ChatGPT 登录成功' : (ref.read(skydiveStateProvider).authNotice ?? '登录失败'));
-        }
+    final submittedUrl = await showAppSheet<String>(
+      context,
+      isScrollControlled: true,
+      builder: (_) => _PasteCallbackSheet(authorizeUrl: session.authorizeUrl),
+    );
+    if (submittedUrl != null && mounted) {
+      final ok = await _ctrl.completeManualCallback(submittedUrl);
+      if (mounted) {
+        showBriefNotice(context, ok ? 'ChatGPT 登录成功' : (ref.read(skydiveStateProvider).authNotice ?? '登录失败'));
       }
-    } finally {
-      controller.dispose();
     }
   }
 
@@ -756,29 +667,31 @@ class _ChannelVoiceSection extends StatelessWidget {
               child: ListPageRow(
                 icon: AppIcons.voice,
                 title: '原生实时语音控屏',
-                subtitle: state.voiceEnabled ? '已启用 48kHz 真麦上行与实时语音对话' : '开启后可直接说话下指令，无需打字',
+                subtitle: state.sessionActive
+                    ? '会话运行中，停止后可切换'
+                    : (state.voiceEnabled ? '已启用 48kHz 真麦上行与实时语音对话' : '开启后可直接说话下指令，无需打字'),
                 subtitleMaxLines: 2,
-                onTap: () => onToggleVoice(!state.voiceEnabled),
+                onTap: state.sessionActive ? null : () => onToggleVoice(!state.voiceEnabled),
                 trailing: Switch(
                   key: const ValueKey('skydive-voice-switch'),
                   value: state.voiceEnabled,
-                  onChanged: feelToggle(onToggleVoice),
+                  onChanged: state.sessionActive ? null : feelToggle(onToggleVoice),
                 ),
               ),
             ),
             ExpandReveal(
-              open: state.voiceEnabled,
+              open: state.voiceEnabled || state.activeVoiceEnabled,
               child: MergeSemantics(
                 child: ListPageRow(
                   icon: AppIcons.readAloud,
                   title: '播放模型语音回复',
-                  subtitle: '通过媒体通道外放模型实时语音回复',
+                  subtitle: state.sessionActive ? '会话运行中，请使用下方外放胶囊控制' : '通过媒体通道外放模型实时语音回复',
                   subtitleMaxLines: 2,
-                  onTap: () => onToggleVoicePlayback(!state.voicePlayback),
+                  onTap: state.sessionActive ? null : () => onToggleVoicePlayback(!state.voicePlayback),
                   trailing: Switch(
                     key: const ValueKey('skydive-voice-playback-switch'),
                     value: state.voicePlayback,
-                    onChanged: feelToggle(onToggleVoicePlayback),
+                    onChanged: state.sessionActive ? null : feelToggle(onToggleVoicePlayback),
                   ),
                 ),
               ),
@@ -1020,7 +933,7 @@ class _LiveControlSection extends StatelessWidget {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        if (state.voiceEnabled) ...[
+                        if (state.activeVoiceEnabled) ...[
                           FilledButton.tonalIcon(
                             key: const ValueKey('skydive-mic-mute-button'),
                             onPressed: onToggleMicMute,
@@ -1110,12 +1023,127 @@ class _LiveControlSection extends StatelessWidget {
 
   static (StatusTone, String) _phaseBadge(SkydiveState state) => switch (state.phase) {
     'starting' || 'connecting' => (StatusTone.busy, '连接中'),
-    'streaming' => (StatusTone.ok, state.voiceEnabled ? '语音控屏中' : '运行中'),
+    'streaming' => (StatusTone.ok, state.activeVoiceEnabled ? '语音控屏中' : '运行中'),
     'paused_safety' => (StatusTone.warn, '安全暂停'),
     'stopping' => (StatusTone.busy, '停止中'),
     'stopped' => (StatusTone.idle, '已停止'),
     _ => (StatusTone.idle, '空闲'),
   };
+}
+
+class _PasteCallbackSheet extends StatefulWidget {
+  const _PasteCallbackSheet({required this.authorizeUrl});
+
+  final String authorizeUrl;
+
+  @override
+  State<_PasteCallbackSheet> createState() => _PasteCallbackSheetState();
+}
+
+class _PasteCallbackSheetState extends State<_PasteCallbackSheet> {
+  final _controller = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    if (data?.text case final clip? when clip.isNotEmpty) {
+      _controller.text = clip.trim();
+      if (_errorText != null) setState(() => _errorText = null);
+    }
+  }
+
+  Future<void> _copyAuthorizeUrl() async {
+    await Clipboard.setData(ClipboardData(text: widget.authorizeUrl));
+    if (!mounted) return;
+    showBriefNotice(context, '已复制授权链接');
+  }
+
+  void _submit() {
+    final raw = _controller.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _errorText = '请先粘贴回调链接');
+      return;
+    }
+    Navigator.pop(context, raw);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final colors = DshColors.of(context);
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: viewInsets.bottom),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const SheetHeader('粘贴回调链接'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: kSheetGutter),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '在浏览器完成登录后，复制地址栏的 localhost:1455/auth/callback?... 链接粘贴到下方。',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: colors.textTertiary, height: 1.5),
+                  ),
+                  const SizedBox(height: 12),
+                  _SoftField(
+                    controller: _controller,
+                    hintText: 'http://localhost:1455/auth/callback?code=...&state=...',
+                    minLines: 2,
+                    maxLines: 4,
+                    onChanged: (_) {
+                      if (_errorText != null) setState(() => _errorText = null);
+                    },
+                  ),
+                  if (_errorText case final err?) ...[
+                    const SizedBox(height: 6),
+                    Text(err, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: colors.danger)),
+                  ],
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonalIcon(
+                        onPressed: () => unawaited(_pasteFromClipboard()),
+                        style: _capsuleButtonStyle(compact: true),
+                        icon: const Icon(AppIcons.paste, size: 16),
+                        label: const Text('从剪贴板粘贴'),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: () => unawaited(_copyAuthorizeUrl()),
+                        style: _capsuleButtonStyle(compact: true),
+                        icon: const Icon(AppIcons.copy, size: 16),
+                        label: const Text('复制授权链接'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton(
+                    onPressed: _submit,
+                    style: _capsuleButtonStyle(),
+                    child: const Text('完成登录'),
+                  ),
+                  const SizedBox(height: 16),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _ProbeCard extends StatelessWidget {

@@ -785,10 +785,49 @@ void main() {
       expect(fakeChannel.lastVoicePlayback, isTrue);
 
       // 3) Live mic/speaker mute controls forward to channel and update state.
+      expect(container.read(skydiveStateProvider).activeVoiceEnabled, isTrue);
       expect(await ctrl.setMicMuted(true), isTrue);
       expect(container.read(skydiveStateProvider).micMuted, isTrue);
       expect(await ctrl.setSpeakerMuted(true), isTrue);
       expect(container.read(skydiveStateProvider).speakerMuted, isTrue);
+
+      // 4) Stopping resets activeVoiceEnabled cleanly while preserving user's voiceEnabled preference.
+      await ctrl.stopSession();
+      final afterStop = container.read(skydiveStateProvider);
+      expect(afterStop.activeVoiceEnabled, isFalse);
+      expect(afterStop.voiceEnabled, isTrue);
+    });
+
+    test('refreshStatus during startSession never clobbers optimistic active state', () async {
+      SharedPreferences.setMockInitialValues({});
+      final authGate = Completer<SkydiveCredentials?>();
+      final fakeChannel = _CountingStartSkydiveChannel();
+      final auth = _DelayedAuthService(authGate.future);
+
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.ensureLoaded();
+      final starting = ctrl.startSession(prompt: '打开设置');
+
+      // Simulate onResume -> refreshStatus while startSession is awaiting credentials (native still idle).
+      await ctrl.refreshStatus();
+      authGate.complete(
+        const SkydiveCredentials(
+          accessToken: 'tok_race',
+          accountId: 'acct_race',
+          planType: 'pro',
+          expiresAt: 9999999999,
+        ),
+      );
+      expect(await starting, isTrue);
+      expect(container.read(skydiveStateProvider).sessionActive, isTrue);
     });
   });
 }

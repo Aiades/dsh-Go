@@ -286,6 +286,11 @@ void main() {
     expect(find.byKey(const ValueKey('skydive-mic-mute-button')), findsOneWidget);
     expect(find.byKey(const ValueKey('skydive-speaker-mute-button')), findsOneWidget);
 
+    // While session is active, voice & playback preference switches are locked to prevent state mismatch.
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-switch'))).onChanged, isNull);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-playback-switch'))).onChanged, isNull);
+    expect(find.text('会话运行中，停止后可切换'), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey('skydive-mic-mute-button')));
     await tester.pumpAndSettle();
     expect(channel.micMutes, [true]);
@@ -299,5 +304,33 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('skydive-stop-button')));
     await tester.pumpAndSettle();
     expect(channel.stopCalls, 1);
+
+    // After stopping, voice switches unlock again.
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-switch'))).onChanged, isNotNull);
+  });
+
+  testWidgets('paste callback sheet disposes controller cleanly across exit animation without error', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream);
+    final voice = _LabFakeVoiceBridge(VoicePermission.granted);
+
+    await _pumpLab(tester, channel: channel, voice: voice, creds: null);
+
+    // Open paste callback sheet from logged-out card.
+    await tester.tap(find.text('粘贴回调链接'));
+    await tester.pumpAndSettle();
+    expect(find.text('完成登录'), findsOneWidget);
+
+    // Submit empty input shows validation message, then dismiss sheet cleanly during exit animation.
+    await tester.tap(find.text('完成登录'));
+    await tester.pump();
+    expect(find.text('请先粘贴回调链接'), findsOneWidget);
+
+    // Pop the sheet and pump through full exit transition to verify zero TextEditingController use-after-dispose.
+    Navigator.of(tester.element(find.text('完成登录'))).pop();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 }
