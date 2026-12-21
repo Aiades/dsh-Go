@@ -17,6 +17,7 @@ import '../../state/phone_overlay_prefs.dart';
 import '../../state/phone_skills_state.dart';
 import '../../state/phone_state.dart';
 import '../../state/phone_turn_end.dart';
+import '../../state/skydive_state.dart';
 import '../common/app_sheet.dart';
 import '../common/app_dialog.dart';
 import '../common/ask_ai.dart';
@@ -50,6 +51,7 @@ import 'phone_skills_page.dart';
 import 'phone_widgets.dart';
 import 'restricted_settings_guide.dart';
 import 'screen_text_sheet.dart';
+import 'skydive/skydive_lab_page.dart';
 
 extension PhoneConfirmModeText on PhoneConfirmMode {
   String get label => switch (this) {
@@ -519,6 +521,10 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
           const QuietSpinner(padding: EdgeInsets.symmetric(vertical: 32))
         else if (ready) ...[
           if (status.enabled) ..._setup(status) else const _WhatItDoes(),
+          if (ref.watch(operatingSystemProvider) == 'android') ...[
+            gap,
+            _SkydiveEntryCard(onTap: () => _push(const SkydiveLabPage())),
+          ],
           gap,
           ..._rules(state),
           gap,
@@ -1208,6 +1214,37 @@ class _SkillsRow extends ConsumerWidget {
       onTap: () =>
           Navigator.of(context)
               .push(MaterialPageRoute<void>(builder: (_) => PhoneSkillsPage(drafts: drafts > 0 && skills == 0))),
+    );
+  }
+}
+
+class _SkydiveEntryCard extends ConsumerWidget {
+  const _SkydiveEntryCard({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (creds, enabled, active) = ref.watch(
+      skydiveStateProvider.select((s) => (s.credentials, s.useAsExperimentalChannel, s.sessionActive)),
+    );
+    final subtitle = active
+        ? '实时会话运行中 · 点击查看与控制'
+        : enabled && creds != null
+        ? '已启用实验渠道 · ${creds.email ?? creds.planLabel}'
+        : creds != null
+        ? '已登录（${creds.planLabel}）· 点击进入实验室'
+        : '未登录 ChatGPT · 点击进入实验室';
+    return ListPageCard(
+      children: [
+        ListPageRow(
+          key: const ValueKey('phone-skydive-entry'),
+          icon: AppIcons.running,
+          title: 'Skydive 实时视觉渠道（实验性）',
+          subtitle: subtitle,
+          onTap: onTap,
+        ),
+      ],
     );
   }
 }

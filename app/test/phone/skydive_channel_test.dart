@@ -1,0 +1,600 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dsh_app/phone/operator/phone_operator_bridge.dart';
+import 'package:dsh_app/phone/operator/phone_operator_loop.dart';
+import 'package:dsh_app/phone/operator/phone_operator_model.dart';
+import 'package:dsh_app/phone/operator/phone_operator_request_log.dart';
+import 'package:dsh_app/state/phone_operator_state.dart';
+import 'package:dsh_app/state/skydive_state.dart';
+import 'package:dsh_client/dsh_client.dart' show ProviderApi;
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _MemoryCredStore implements SkydiveCredentialStore {
+  _MemoryCredStore([this.current]);
+
+  SkydiveCredentials? current;
+
+  @override
+  Future<SkydiveCredentials?> read() async => current;
+
+  @override
+  Future<void> write(SkydiveCredentials credentials) async => current = credentials;
+
+  @override
+  Future<void> clear() async => current = null;
+}
+
+Future<Object?> _pushOperatorCall(String method, Map<String, Object?> arguments) {
+  const ch = PhoneOperatorBridge.channel;
+  final reply = Completer<Object?>();
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  unawaited(
+    messenger.handlePlatformMessage(ch.name, ch.codec.encodeMethodCall(MethodCall(method, arguments)), (data) {
+      try {
+        reply.complete(data == null ? null : ch.codec.decodeEnvelope(data));
+      } catch (e, st) {
+        reply.completeError(e, st);
+      }
+    }),
+  );
+  return reply.future;
+}
+
+Map<String, Object?> _operatorStartArgs(String id, {int budgetMs = 15000, bool background = true}) => {
+  'invocation': id,
+  'sessionId': 'session-$id',
+  'taskId': 42,
+  'background': background,
+  'goal': '打开设置查看电池电量',
+  'hint': '只看不改',
+  'initialOutput': {
+    'text':
+        '屏幕 ${background ? 'b1 · 后台屏' : 's1'} · Example · 竖屏 · 键盘收起 · 共 1 项\n中部\n  [1] 文本 列表'
+        '${background ? '\n（树扫描完整；已读元素全列出）' : ''}',
+    'isError': false,
+  },
+  'deadlineRemainingMs': budgetMs,
+};
+
+http.Response _sseResponse(String text) {
+  final payload = jsonEncode({
+    'choices': [
+      {
+        'delta': {'content': text},
+        'finish_reason': 'stop',
+      },
+    ],
+  });
+  return http.Response.bytes(utf8.encode('data: $payload\n\ndata: [DONE]\n\n'), 200);
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('SkydiveChannel serialization & SkydiveEvent parsing', () {
+    const methods = MethodChannel('test/skydive');
+    const events = EventChannel('test/skydive/events');
+    final recorded = <MethodCall>[];
+    late SkydiveChannel channel;
+
+    setUp(() {
+      recorded.clear();
+      channel = SkydiveChannel(methods: methods, events: events);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methods, (
+        call,
+      ) async {
+        recorded.add(call);
+        return switch (call.method) {
+          'status' => {
+            'privilegedMode': 'shizuku',
+            'privilegedReady': true,
+            'a11yConnected': true,
+            'active': false,
+            'phase': 'idle',
+            'deviceWidth': 1260,
+            'deviceHeight': 2800,
+            'recommendedStreamWidth': 480,
+            'recommendedStreamHeight': 1056,
+          },
+          'probe' => {
+            'ok': true,
+            'sessionId': 'sd_sess_01',
+            'handshakeMs': 320,
+            'iceMs': 180,
+            'sessionCreatedMs': 610,
+            'rttMs': 42.5,
+          },
+          'startSession' => {'ok': true, 'sessionId': 'sd_live_02'},
+          'runOnceTask' => {
+            'completed': true,
+            'stopReason': 'computer_stop',
+            'actionsExecuted': 4,
+            'summary': '当前电量 86%',
+            'topPackage': 'com.android.settings',
+          },
+          'sendInstruction' || 'handoffToMain' || 'stopSession' => true,
+          _ => null,
+        };
+      });
+    });
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(methods, null);
+    });
+
+    test('serializes all method channel calls with exact keys', () async {
+      final st = await channel.status();
+      expect(st.ready, isTrue);
+      expect(st.privilegedMode, 'shizuku');
+      expect(st.privilegedReady, isTrue);
+      expect(st.recommendedStreamWidth, 480);
+      expect(st.recommendedStreamHeight, 1056);
+
+      final probe = await channel.probe(
+        accessToken: 'tok_a',
+        accountId: 'acct_a',
+        model: 'sd-fast',
+        reasoning: SkydiveReasoning.medium,
+      );
+      expect(probe.ok, isTrue);
+      expect(probe.sessionId, 'sd_sess_01');
+      expect(probe.handshakeMs, 320);
+      expect(probe.rttMs, 42.5);
+      expect(recorded.last.arguments, {
+        'accessToken': 'tok_a',
+        'accountId': 'acct_a',
+        'model': 'sd-fast',
+        'reasoning': 'medium',
+      });
+
+      final started = await channel.startSession(
+        accessToken: 'tok_a',
+        accountId: 'acct_a',
+        prompt: '打开设置',
+        captureMode: SkydiveCaptureMode.backgroundVirtual,
+        speed: SkydiveSpeed.ultrafast,
+        reasoning: SkydiveReasoning.high,
+        once: false,
+        maxDurationSec: 120,
+        initialPackage: 'com.android.settings',
+        allowSettings: true,
+        uiContext: false,
+      );
+      expect(started.ok, isTrue);
+      expect(started.sessionId, 'sd_live_02');
+      expect(recorded.last.arguments, {
+        'accessToken': 'tok_a',
+        'accountId': 'acct_a',
+        'prompt': '打开设置',
+        'captureMode': 'background_virtual',
+        'speed': 'ultrafast',
+        'model': 'sd-ultrafast',
+        'reasoning': 'high',
+        'once': false,
+        'maxDurationSec': 120,
+        'initialPackage': 'com.android.settings',
+        'allowSettings': true,
+        'uiContext': false,
+      });
+
+      final task = await channel.runOnceTask(
+        accessToken: 'tok_a',
+        accountId: 'acct_a',
+        prompt: '查看电池',
+        captureMode: SkydiveCaptureMode.mainPrivileged,
+      );
+      expect(task.completed, isTrue);
+      expect(task.actionsExecuted, 4);
+      expect(task.topPackage, 'com.android.settings');
+      expect((recorded.last.arguments as Map)['once'], isTrue);
+      expect((recorded.last.arguments as Map)['captureMode'], 'main_privileged');
+
+      expect(await channel.sendInstruction('继续下滑'), isTrue);
+      expect(recorded.last.arguments, {'text': '继续下滑'});
+      expect(await channel.handoffToMain(), isTrue);
+      expect(await channel.stopSession(), isTrue);
+    });
+
+    test('parses every SkydiveEvent variant cleanly', () {
+      final phase = SkydiveEvent.fromMap({'type': 'phase', 'phase': 'streaming', 'sessionId': 's1'});
+      expect(phase, isA<SkydivePhaseEvent>());
+      expect((phase as SkydivePhaseEvent).phase, 'streaming');
+      expect(phase.sessionId, 's1');
+
+      final telemetry = SkydiveEvent.fromMap({
+        'type': 'telemetry',
+        'fps': 19.5,
+        'width': 480,
+        'height': 1056,
+        'framesSent': 120,
+        'keyFramesSent': 6,
+        'rttMs': 38.2,
+        'topPackage': 'com.android.settings',
+      });
+      expect(telemetry, isA<SkydiveTelemetryEvent>());
+      expect((telemetry as SkydiveTelemetryEvent).fps, 19.5);
+      expect(telemetry.framesSent, 120);
+      expect(telemetry.topPackage, 'com.android.settings');
+
+      final action = SkydiveEvent.fromMap({
+        'type': 'action',
+        'commandId': 'cmd_1',
+        'commandType': 'computer.click',
+        'summary': 'click (240, 520)',
+        'status': 'succeeded',
+        'timestampMs': 1700000000000,
+      });
+      expect(action, isA<SkydiveActionEvent>());
+      expect((action as SkydiveActionEvent).commandType, 'computer.click');
+
+      final safety = SkydiveEvent.fromMap({
+        'type': 'safety',
+        'code': 'deny_package',
+        'reason': '命中敏感金融应用',
+        'packageName': 'com.eg.android.AlipayGphone',
+        'canHandoff': true,
+        'paused': true,
+      });
+      expect(safety, isA<SkydiveSafetyEvent>());
+      expect((safety as SkydiveSafetyEvent).canHandoff, isTrue);
+      expect(safety.packageName, 'com.eg.android.AlipayGphone');
+
+      final error = SkydiveEvent.fromMap({'type': 'error', 'code': 'rate_limit_exceeded', 'message': '限流'});
+      expect(error, isA<SkydiveErrorEvent>());
+      expect((error as SkydiveErrorEvent).code, 'rate_limit_exceeded');
+
+      final stopped = SkydiveEvent.fromMap({
+        'type': 'stopped',
+        'reason': 'computer_stop',
+        'completed': true,
+        'actionsExecuted': 3,
+        'topPackage': 'com.android.settings',
+      });
+      expect(stopped, isA<SkydiveStoppedEvent>());
+      expect((stopped as SkydiveStoppedEvent).completed, isTrue);
+
+      final unknown = SkydiveEvent.fromMap({'type': 'future_event', 'x': 1});
+      expect(unknown, isA<SkydiveUnknownEvent>());
+    });
+  });
+
+  group('PhoneOperatorBridge Skydive experimental channel routing', () {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final nativeOperatorCalls = <MethodCall>[];
+    late PhoneOperatorRequestLog requestLog;
+    PhoneOperatorBridge? bridge;
+
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      nativeOperatorCalls.clear();
+      requestLog = PhoneOperatorRequestLog();
+      bridge = null;
+      messenger.setMockMethodCallHandler(PhoneOperatorBridge.channel, (call) async {
+        nativeOperatorCalls.add(call);
+        if (call.method == 'operatorStep') {
+          return {
+            'text': '屏幕 b2 · 后台屏 · 设置 · 竖屏 · 键盘收起 · 共 1 项\n中部\n  [1] 文本 电池 86%\n（树扫描完整；已读元素全列出）',
+            'isError': false,
+          };
+        }
+        return true;
+      });
+    });
+
+    tearDown(() {
+      bridge?.dispose();
+      requestLog.dispose();
+      messenger.setMockMethodCallHandler(PhoneOperatorBridge.channel, null);
+    });
+
+    test('uses Skydive experimental runner when it returns a non-null handoff and skips legacy model', () async {
+      var loadModelCalls = 0;
+      bridge = PhoneOperatorBridge(
+        requestLog: requestLog,
+        loadModel: (_) async {
+          loadModelCalls++;
+          return null;
+        },
+        runSkydiveExperimental: ({
+          required goal,
+          hint,
+          required background,
+          required budget,
+          required cancellation,
+        }) async {
+          expect(goal, '打开设置查看电池电量');
+          expect(hint, '只看不改');
+          expect(background, isTrue);
+          return formatSkydiveTaskHandoff(
+            goal: goal,
+            result: const SkydiveTaskResult(
+              completed: true,
+              stopReason: 'computer_stop',
+              actionsExecuted: 3,
+              summary: '当前电池电量为 86%',
+              topPackage: 'com.android.settings',
+            ),
+          );
+        },
+      )..attach();
+
+      final reply = await _pushOperatorCall('operatorStart', _operatorStartArgs('skydive-1')) as Map?;
+      expect(reply, isNotNull);
+      expect(reply!['isError'], isFalse);
+      final text = reply['text'] as String;
+      expect(text, contains('打开设置查看电池电量'));
+      expect(text, contains('已完成'));
+      expect(text, contains('执行步数：3'));
+      expect(text, contains('computer_stop'));
+      expect(text, contains('com.android.settings'));
+      expect(text, contains('86%'));
+      expect(loadModelCalls, 0);
+      expect(nativeOperatorCalls.where((c) => c.method == 'operatorStep'), isEmpty);
+    });
+
+    test('propagates operatorCancel to Skydive cancellation hook and stops cleanly', () async {
+      final started = Completer<void>();
+      final neverReturns = Completer<Map<String, Object>?>();
+      var stopCalled = 0;
+
+      bridge = PhoneOperatorBridge(
+        requestLog: requestLog,
+        loadModel: (_) async => null,
+        runSkydiveExperimental: ({
+          required goal,
+          hint,
+          required background,
+          required budget,
+          required cancellation,
+        }) {
+          cancellation.onCancel(() => stopCalled++);
+          started.complete();
+          return neverReturns.future;
+        },
+      )..attach();
+
+      final pending = _pushOperatorCall('operatorStart', _operatorStartArgs('skydive-cancel'));
+      await started.future;
+      await _pushOperatorCall('operatorCancel', {'invocation': 'skydive-cancel'});
+
+      final reply = await pending as Map?;
+      expect(stopCalled, 1);
+      expect(reply?['isError'], isFalse);
+      expect(reply?['text'], contains('已中止'));
+    });
+
+    test('falls back seamlessly to standard PhoneOperator loop when Skydive returns null', () async {
+      var skydiveInvoked = 0;
+      var loadModelCalls = 0;
+      final testModel = PhoneOperatorModel(
+        endpoint: Uri.parse('https://example.invalid/v1/chat/completions'),
+        protocol: ProviderApi.openaiCompletions,
+        model: 'mobile',
+        apiKey: '',
+      );
+
+      bridge = PhoneOperatorBridge(
+        requestLog: requestLog,
+        runSkydiveExperimental: ({
+          required goal,
+          hint,
+          required background,
+          required budget,
+          required cancellation,
+        }) async {
+          skydiveInvoked++;
+          return null;
+        },
+        loadModel: (_) async {
+          loadModelCalls++;
+          return testModel;
+        },
+        clientFactory: () => MockClient((_) async => _sseResponse('{"do":"read"}\n{"handoff":"已读完"}\n')),
+      )..attach();
+
+      final reply = await _pushOperatorCall('operatorStart', _operatorStartArgs('skydive-fallback')) as Map?;
+      expect(skydiveInvoked, 1);
+      expect(loadModelCalls, 1);
+      expect(reply?['isError'], isFalse);
+      expect(reply?['text'], contains('已读完'));
+    });
+
+    test('runSkydiveExperimentalOperatorTask gates on toggle/login and binds stopSession on cancel', () async {
+      const skydiveMethods = MethodChannel('test/skydive/op');
+      final skydiveCalls = <MethodCall>[];
+      Completer<Map<Object?, Object?>>? blockedTask;
+
+      messenger.setMockMethodCallHandler(skydiveMethods, (call) async {
+        skydiveCalls.add(call);
+        if (call.method == 'runOnceTask') {
+          if (blockedTask case final pending?) return pending.future;
+          return {
+            'completed': true,
+            'stopReason': 'computer_stop',
+            'actionsExecuted': 2,
+            'summary': '电池电量 91%',
+            'topPackage': 'com.android.settings',
+          };
+        }
+        if (call.method == 'stopSession') return true;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(skydiveMethods, null));
+
+      final store = _MemoryCredStore(
+        const SkydiveCredentials(
+          accessToken: 'fresh_token',
+          accountId: 'acct_live',
+          planType: 'pro',
+          expiresAt: 9999999999,
+        ),
+      );
+      final channel = SkydiveChannel(methods: skydiveMethods);
+      final auth = SkydiveAuthService(store: store, nowUnixSecs: () => 1000);
+
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(channel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Expose a Ref through a lightweight test provider.
+      final runnerProvider = Provider<
+        Future<Map<String, Object>?> Function(PhoneOperatorCancellation)
+      >(
+        (ref) => (cancel) => runSkydiveExperimentalOperatorTask(
+          ref,
+          goal: '查看电池',
+          hint: '快速',
+          background: true,
+          budget: const Duration(seconds: 30),
+          cancellation: cancel,
+        ),
+      );
+      final run = container.read(runnerProvider);
+
+      // 1) Toggle off -> returns null without touching native channel.
+      await container.read(skydiveStateProvider.notifier).ensureLoaded();
+      expect(await run(PhoneOperatorCancellation()), isNull);
+      expect(skydiveCalls, isEmpty);
+
+      // 2) Toggle on + signed in -> invokes runOnceTask and returns formatted handoff.
+      await container.read(skydiveStateProvider.notifier).setUseAsExperimentalChannel(true);
+      final handoff = await run(PhoneOperatorCancellation());
+      expect(handoff, isNotNull);
+      expect(handoff!['text'], contains('电池电量 91%'));
+      expect(skydiveCalls.map((c) => c.method), ['runOnceTask']);
+
+      // 3) Cancellation triggers stopSession.
+      skydiveCalls.clear();
+      blockedTask = Completer<Map<Object?, Object?>>();
+      final cancelToken = PhoneOperatorCancellation();
+      final inFlight = run(cancelToken);
+      await Future<void>.delayed(Duration.zero);
+      cancelToken.cancel();
+      await Future<void>.delayed(Duration.zero);
+      expect(skydiveCalls.map((c) => c.method), ['runOnceTask', 'stopSession']);
+      blockedTask.complete({
+        'completed': false,
+        'stopReason': 'cancelled',
+        'actionsExecuted': 0,
+      });
+      await inFlight;
+
+      // 4) Logged out -> returns null seamlessly.
+      skydiveCalls.clear();
+      blockedTask = null;
+      await store.clear();
+      expect(await run(PhoneOperatorCancellation()), isNull);
+      expect(skydiveCalls, isEmpty);
+    });
+  });
+
+  group('SkydiveController state, persistence & event stream', () {
+    test('persists preferences and caps action history at 80 entries', () async {
+      SharedPreferences.setMockInitialValues({});
+      final controllerEvents = StreamController<SkydiveEvent>.broadcast();
+      addTearDown(controllerEvents.close);
+
+      final fakeChannel = _StreamSkydiveChannel(controllerEvents.stream);
+      final auth = SkydiveAuthService(store: _MemoryCredStore());
+
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.ensureLoaded();
+      expect(container.read(skydiveStateProvider).uiContext, isTrue);
+
+      await ctrl.setUseAsExperimentalChannel(true);
+      await ctrl.setCaptureMode(SkydiveCaptureMode.mainPrivileged);
+      await ctrl.setSpeed(SkydiveSpeed.ultrafast);
+      await ctrl.setReasoning(SkydiveReasoning.high);
+      await ctrl.setAllowSettings(true);
+      await ctrl.setUiContext(false);
+
+      // Re-reading into a fresh container verifies SharedPreferences persistence.
+      final container2 = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container2.dispose);
+      final loaded = await container2.read(skydiveStateProvider.notifier).ensureLoaded();
+      expect(loaded.useAsExperimentalChannel, isTrue);
+      expect(loaded.captureMode, SkydiveCaptureMode.mainPrivileged);
+      expect(loaded.speed, SkydiveSpeed.ultrafast);
+      expect(loaded.reasoning, SkydiveReasoning.high);
+      expect(loaded.allowSettings, isTrue);
+      expect(loaded.uiContext, isFalse);
+
+      // Refreshing ready status subscribes to event stream.
+      await ctrl.refreshStatus();
+      controllerEvents.add(const SkydivePhaseEvent(phase: 'streaming', sessionId: 'sd_1'));
+      controllerEvents.add(
+        const SkydiveTelemetryEvent(
+          fps: 18.0,
+          width: 480,
+          height: 1056,
+          framesSent: 50,
+          keyFramesSent: 3,
+          rttMs: 25.0,
+          topPackage: 'com.android.settings',
+        ),
+      );
+      for (var i = 0; i < 95; i++) {
+        controllerEvents.add(
+          SkydiveActionEvent(commandType: 'computer.click', summary: 'step $i', status: 'succeeded'),
+        );
+      }
+      controllerEvents.add(
+        const SkydiveSafetyEvent(
+          code: 'deny_package',
+          reason: '金融应用拦截',
+          packageName: 'com.example.bank',
+          canHandoff: true,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final state = container.read(skydiveStateProvider);
+      expect(state.sessionId, 'sd_1');
+      expect(state.telemetry.fps, 18.0);
+      expect(state.telemetry.topPackage, 'com.android.settings');
+      expect(state.actions.length, SkydiveController.maxActionEntries);
+      expect(state.actions.first.summary, 'step 94');
+      expect(state.safetyAlert?.canHandoff, isTrue);
+      expect(state.phase, 'paused_safety');
+    });
+  });
+}
+
+class _StreamSkydiveChannel extends SkydiveChannel {
+  _StreamSkydiveChannel(this._stream);
+
+  final Stream<SkydiveEvent> _stream;
+
+  @override
+  Stream<SkydiveEvent> get events => _stream;
+
+  @override
+  Future<SkydiveNativeStatus> status() async => const SkydiveNativeStatus(
+    ready: true,
+    privilegedMode: 'shizuku',
+    privilegedReady: true,
+  );
+}
