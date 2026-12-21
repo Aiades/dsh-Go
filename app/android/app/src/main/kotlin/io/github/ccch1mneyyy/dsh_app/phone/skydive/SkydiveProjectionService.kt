@@ -1,5 +1,6 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -47,6 +49,7 @@ class SkydiveProjectionService : Service() {
     private val captureGen = AtomicLong(0)
     private val stopped = AtomicBoolean(false)
     private var foregroundStarted = false
+    private var activeFgsType = 0
     private var receiverRegistered = false
     private var activeRequestId = 0L
     private var lastStartId = 0
@@ -93,6 +96,7 @@ class SkydiveProjectionService : Service() {
         val height = intent?.getIntExtra(SkydiveProjectionActivity.EXTRA_HEIGHT, 1056) ?: 1056
         val fps = intent?.getIntExtra(SkydiveProjectionActivity.EXTRA_FPS, 20) ?: 20
         val bitrate = intent?.getIntExtra(SkydiveProjectionActivity.EXTRA_BITRATE, 2_500_000) ?: 2_500_000
+        val withMicrophone = intent?.getBooleanExtra(SkydiveProjectionActivity.EXTRA_WITH_MICROPHONE, false) == true
 
         val gen = captureGen.incrementAndGet()
         lastStartId = startId
@@ -108,8 +112,10 @@ class SkydiveProjectionService : Service() {
         // Always enter foreground before any early return so rapid stop->start reuse or stale
         // startForegroundService intents never trip ForegroundServiceDidNotStartInTimeException.
         try {
-            if (!foregroundStarted) {
-                startProjectionForeground()
+            val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val desiredType = resolveForegroundServiceTypes(Build.VERSION.SDK_INT, withMicrophone, micGranted)
+            if (!foregroundStarted || activeFgsType != desiredType) {
+                startProjectionForeground(includeMic = withMicrophone && micGranted, fgsType = desiredType)
             }
         } catch (_: Exception) {
             onConsentFailed(requestId, "projection_foreground_failed")
@@ -141,7 +147,7 @@ class SkydiveProjectionService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startProjectionForeground() {
+    private fun startProjectionForeground(includeMic: Boolean, fgsType: Int) {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
@@ -162,16 +168,17 @@ class SkydiveProjectionService : Service() {
         }
         val notification = builder
             .setSmallIcon(R.drawable.ic_stat_dsh)
-            .setContentTitle("Skydive 正在采集主屏画面")
+            .setContentTitle(if (includeMic) "Skydive 正在采集主屏与实时语音" else "Skydive 正在采集主屏画面")
             .setContentText("实时视觉控屏试验进行中，熄屏或停止后自动结束")
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            startForeground(NOTIFICATION_ID, notification, fgsType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
         foregroundStarted = true
+        activeFgsType = fgsType
     }
 
     private fun startCapture(
@@ -361,6 +368,7 @@ class SkydiveProjectionService : Service() {
                         if (foregroundStarted) {
                             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                             foregroundStarted = false
+                            activeFgsType = 0
                         }
                         stopSelf(lastStartId)
                     }
@@ -378,6 +386,7 @@ class SkydiveProjectionService : Service() {
         if (foregroundStarted) {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             foregroundStarted = false
+            activeFgsType = 0
         }
         workerThread.quitSafely()
         super.onDestroy()
@@ -431,6 +440,20 @@ class SkydiveProjectionService : Service() {
             current.complete(ok = false, error = errorCode)
         }
 
+        internal fun resolveForegroundServiceTypes(
+            sdkInt: Int,
+            withMicrophone: Boolean,
+            micPermissionGranted: Boolean,
+        ): Int {
+            if (sdkInt < 29) return 0
+            val base = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            return if (sdkInt >= 30 && withMicrophone && micPermissionGranted) {
+                base or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                base
+            }
+        }
+
         /**
          * Launches the transparent consent Activity and waits for the MediaProjection encoder
          * pipeline to come online (up to [timeoutMs]). Must be called off the main thread.
@@ -444,6 +467,7 @@ class SkydiveProjectionService : Service() {
             bitrate: Int,
             sink: FrameSink,
             onStopped: (String) -> Unit,
+            withMicrophone: Boolean = false,
             timeoutMs: Long = 35_000L,
         ): StartResult {
             stop(appContext)
@@ -456,6 +480,7 @@ class SkydiveProjectionService : Service() {
                 .putExtra(SkydiveProjectionActivity.EXTRA_HEIGHT, height)
                 .putExtra(SkydiveProjectionActivity.EXTRA_FPS, fps)
                 .putExtra(SkydiveProjectionActivity.EXTRA_BITRATE, bitrate)
+                .putExtra(SkydiveProjectionActivity.EXTRA_WITH_MICROPHONE, withMicrophone)
             try {
                 if (hostActivity != null) {
                     hostActivity.startActivity(intent)

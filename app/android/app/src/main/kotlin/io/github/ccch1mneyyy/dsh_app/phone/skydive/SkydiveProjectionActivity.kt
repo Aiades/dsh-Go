@@ -18,6 +18,7 @@ class SkydiveProjectionActivity : Activity() {
     private var height = 1056
     private var fps = 20
     private var bitrate = 2_500_000
+    private var withMicrophone = false
     private var requested = false
     private var handedOff = false
 
@@ -28,6 +29,7 @@ class SkydiveProjectionActivity : Activity() {
         height = intent.getIntExtra(EXTRA_HEIGHT, 1056)
         fps = intent.getIntExtra(EXTRA_FPS, 20)
         bitrate = intent.getIntExtra(EXTRA_BITRATE, 2_500_000)
+        withMicrophone = intent.getBooleanExtra(EXTRA_WITH_MICROPHONE, false)
         requested = savedInstanceState?.getBoolean(STATE_REQUESTED) == true
 
         if (!SkydiveProjectionService.isPendingRequest(requestId)) {
@@ -74,6 +76,7 @@ class SkydiveProjectionActivity : Activity() {
                 .putExtra(EXTRA_HEIGHT, height)
                 .putExtra(EXTRA_FPS, fps)
                 .putExtra(EXTRA_BITRATE, bitrate)
+                .putExtra(EXTRA_WITH_MICROPHONE, withMicrophone)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
@@ -104,5 +107,6 @@ class SkydiveProjectionActivity : Activity() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
         const val EXTRA_BITRATE = "bitrate"
+        const val EXTRA_WITH_MICROPHONE = "with_microphone"
     }
 }

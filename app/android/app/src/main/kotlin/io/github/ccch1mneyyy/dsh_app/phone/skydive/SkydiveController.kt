@@ -1,11 +1,13 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
+import android.Manifest
 import android.app.Activity
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.LocalSocket
@@ -52,6 +54,9 @@ class SkydiveController(
     private val appContext: Context,
     private val activityProvider: () -> Activity? = { null },
     private val emitEvent: (Map<String, Any?>) -> Unit = {},
+    private val micPermissionChecker: () -> Boolean = {
+        appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    },
 ) {
     data class StartParams(
         val accessToken: String,
@@ -66,9 +71,11 @@ class SkydiveController(
         val initialPackage: String? = null,
         val allowSettings: Boolean = false,
         val uiContext: Boolean = true,
+        val voiceEnabled: Boolean = false,
+        val voicePlayback: Boolean = true,
     ) {
         override fun toString(): String =
-            "StartParams(captureMode=$captureMode, speed=$speed, model=$model, reasoning=$reasoning, once=$once, maxDurationSec=$maxDurationSec, initialPackage=$initialPackage, allowSettings=$allowSettings, uiContext=$uiContext)"
+            "StartParams(captureMode=$captureMode, speed=$speed, model=$model, reasoning=$reasoning, once=$once, maxDurationSec=$maxDurationSec, initialPackage=$initialPackage, allowSettings=$allowSettings, uiContext=$uiContext, voiceEnabled=$voiceEnabled, voicePlayback=$voicePlayback)"
     }
 
     private data class CompletionSummary(
@@ -110,6 +117,8 @@ class SkydiveController(
         @Volatile var cachedIdrFrame: ByteArray? = null
         @Volatile var cachedIdrPtsUs: Long = 0L
         @Volatile var usesProjection: Boolean = false
+        @Volatile var micMuted: Boolean = false
+        @Volatile var speakerMuted: Boolean = if (params.voiceEnabled) !params.voicePlayback else true
         val initialPromptSent = AtomicBoolean(false)
         val stopping = AtomicBoolean(false)
         val actionsExecuted = AtomicInteger(0)
@@ -138,16 +147,22 @@ class SkydiveController(
         val rec = computeStreamSize(physW, physH, DEFAULT_MAX_LONG_EDGE)
         val priv = runCatching { BackgroundControl.get(appContext).privilegedSummary() }.getOrNull()
         val cur = active
+        val isActive = cur != null && !cur.stopping.get()
+        val voiceActive = isActive && cur!!.params.voiceEnabled
         return linkedMapOf(
             "privilegedMode" to (priv?.mode ?: "off"),
             "privilegedReady" to (priv?.ready == true),
             "a11yConnected" to a11yExecutor.isConnected(),
-            "active" to (cur != null && !cur.stopping.get()),
+            "active" to isActive,
             "phase" to (cur?.phase ?: PHASE_IDLE),
             "deviceWidth" to physW,
             "deviceHeight" to physH,
             "recommendedStreamWidth" to rec.width,
             "recommendedStreamHeight" to rec.height,
+            "micPermissionGranted" to runCatching { micPermissionChecker() }.getOrDefault(false),
+            "voiceEnabled" to voiceActive,
+            "micMuted" to (if (voiceActive) cur!!.micMuted else false),
+            "speakerMuted" to (if (voiceActive) cur!!.speakerMuted else true),
         )
     }
 
@@ -327,13 +342,11 @@ class SkydiveController(
     fun startSession(params: StartParams): Map<String, Any?> = startSessionInternal(params).first
 
     private fun startSessionInternal(params: StartParams): Pair<Map<String, Any?>, ActiveSession?> {
-        if (params.accessToken.isBlank() || params.accountId.isBlank()) {
-            return startFailure("missing_credentials", "请先登录有效的 ChatGPT 账号") to null
+        val micGranted = runCatching { micPermissionChecker() }.getOrDefault(false)
+        validateStartParams(params, micPermissionGranted = micGranted)?.let { (code, msg) ->
+            return startFailure(code, msg) to null
         }
         val mode = params.captureMode
-        if (mode !in VALID_CAPTURE_MODES) {
-            return startFailure("invalid_mode", "不支持的采集模式：$mode") to null
-        }
         if (isDeviceLockedOrScreenOff()) {
             return startFailure(SkydiveSafetyGuard.RULE_LOCKED, "设备当前锁屏或熄屏，请亮屏解锁后再启动") to null
         }
@@ -410,7 +423,11 @@ class SkydiveController(
             )
             val creds = SkydiveCredentials(params.accessToken, params.accountId)
 
-            val offerSdp = webrtc.createGatheredOfferSdp(ICE_GATHER_TIMEOUT_MS)
+            val offerSdp = webrtc.createGatheredOfferSdp(
+                iceGatherTimeoutMs = ICE_GATHER_TIMEOUT_MS,
+                voiceEnabled = params.voiceEnabled,
+                voicePlayback = params.voicePlayback,
+            )
             val handshake = SkydiveHandshakeClient.createSession(creds, offerSdp, config)
             session.sessionId = handshake.sessionId
 
@@ -424,6 +441,7 @@ class SkydiveController(
 
             webrtc.applyAnswerSdp(handshake.answerSdp)
             requestKeyFrame(session)
+            emitVoiceState(session)
 
             startTelemetryAndWatchdog(session)
 
@@ -433,6 +451,9 @@ class SkydiveController(
                 "captureMode" to mode,
                 "streamWidth" to session.streamW,
                 "streamHeight" to session.streamH,
+                "voiceEnabled" to params.voiceEnabled,
+                "micMuted" to session.micMuted,
+                "speakerMuted" to session.speakerMuted,
                 "errorCode" to null,
                 "errorMessage" to null,
             ) to session
@@ -565,6 +586,56 @@ class SkydiveController(
             "packageName" to pkg,
             "errorCode" to if (ok) null else (reply?.getString(Proto.ERROR) ?: "handoff_failed"),
             "errorMessage" to if (ok) null else "移交到主屏失败",
+        )
+    }
+
+    fun setMicMuted(muted: Boolean): Map<String, Any?> {
+        val session = active
+        if (session == null || session.stopping.get()) {
+            return mapOf("ok" to false, "errorCode" to "not_active", "errorMessage" to "当前没有运行中的 Skydive 会话")
+        }
+        if (!session.params.voiceEnabled) {
+            return mapOf("ok" to false, "errorCode" to "voice_not_enabled", "errorMessage" to "当前会话未开启原生实时语音")
+        }
+        val webrtc = session.webrtcRef.get()
+            ?: return mapOf("ok" to false, "errorCode" to "not_connected", "errorMessage" to "WebRTC 尚未连接")
+        val ok = webrtc.setMicMuted(muted)
+        if (ok) {
+            session.micMuted = muted
+            emitVoiceState(session)
+        }
+        return linkedMapOf(
+            "ok" to ok,
+            "voiceEnabled" to true,
+            "micMuted" to session.micMuted,
+            "speakerMuted" to session.speakerMuted,
+            "errorCode" to if (ok) null else "voice_control_failed",
+            "errorMessage" to if (ok) null else "切换麦克风静音失败",
+        )
+    }
+
+    fun setSpeakerMuted(muted: Boolean): Map<String, Any?> {
+        val session = active
+        if (session == null || session.stopping.get()) {
+            return mapOf("ok" to false, "errorCode" to "not_active", "errorMessage" to "当前没有运行中的 Skydive 会话")
+        }
+        if (!session.params.voiceEnabled) {
+            return mapOf("ok" to false, "errorCode" to "voice_not_enabled", "errorMessage" to "当前会话未开启原生实时语音")
+        }
+        val webrtc = session.webrtcRef.get()
+            ?: return mapOf("ok" to false, "errorCode" to "not_connected", "errorMessage" to "WebRTC 尚未连接")
+        val ok = webrtc.setSpeakerMuted(muted)
+        if (ok) {
+            session.speakerMuted = muted
+            emitVoiceState(session)
+        }
+        return linkedMapOf(
+            "ok" to ok,
+            "voiceEnabled" to true,
+            "micMuted" to session.micMuted,
+            "speakerMuted" to session.speakerMuted,
+            "errorCode" to if (ok) null else "voice_control_failed",
+            "errorMessage" to if (ok) null else "切换扬声器静音失败",
         )
     }
 
@@ -703,6 +774,7 @@ class SkydiveController(
                     }
                 }
             },
+            withMicrophone = session.params.voiceEnabled,
         )
         if (!startRes.ok) {
             val code = startRes.errorCode ?: "projection_denied"
@@ -1598,6 +1670,18 @@ class SkydiveController(
         )
     }
 
+    private fun emitVoiceState(session: ActiveSession) {
+        emitEvent(
+            linkedMapOf(
+                "type" to "voice_state",
+                "voiceEnabled" to session.params.voiceEnabled,
+                "micMuted" to session.micMuted,
+                "speakerMuted" to session.speakerMuted,
+                "timestampMs" to System.currentTimeMillis(),
+            ),
+        )
+    }
+
     private fun emitError(code: String, message: String, fatal: Boolean) {
         emitEvent(
             linkedMapOf(
@@ -1681,6 +1765,25 @@ class SkydiveController(
             MODE_MAIN_PRIVILEGED,
             MODE_MAIN_A11Y,
         )
+
+        internal fun validateStartParams(
+            params: StartParams,
+            micPermissionGranted: Boolean,
+        ): Pair<String, String>? {
+            if (params.accessToken.isBlank() || params.accountId.isBlank()) {
+                return "missing_credentials" to "请先登录有效的 ChatGPT 账号"
+            }
+            if (params.captureMode !in VALID_CAPTURE_MODES) {
+                return "invalid_mode" to "不支持的采集模式：${params.captureMode}"
+            }
+            if (params.voiceEnabled && !micPermissionGranted) {
+                return "mic_permission_required" to "需要麦克风权限才能开启原生实时语音控屏"
+            }
+            if (params.prompt.isBlank() && !(params.voiceEnabled && !params.once)) {
+                return "empty_prompt" to "请输入任务指令"
+            }
+            return null
+        }
         private val PACKAGE_REGEX = Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+")
 
         private const val DEFAULT_MAX_LONG_EDGE = 1056

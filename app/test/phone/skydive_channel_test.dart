@@ -7,6 +7,8 @@ import 'package:dsh_app/phone/operator/phone_operator_model.dart';
 import 'package:dsh_app/phone/operator/phone_operator_request_log.dart';
 import 'package:dsh_app/state/phone_operator_state.dart';
 import 'package:dsh_app/state/skydive_state.dart';
+import 'package:dsh_app/state/voice_state.dart';
+import 'package:dsh_app/voice/voice_bridge.dart';
 import 'package:dsh_client/dsh_client.dart' show ProviderApi;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -101,6 +103,10 @@ void main() {
             'deviceHeight': 2800,
             'recommendedStreamWidth': 480,
             'recommendedStreamHeight': 1056,
+            'micPermissionGranted': true,
+            'voiceEnabled': false,
+            'micMuted': false,
+            'speakerMuted': true,
           },
           'probe' => {
             'ok': true,
@@ -118,7 +124,7 @@ void main() {
             'summary': '当前电量 86%',
             'topPackage': 'com.android.settings',
           },
-          'sendInstruction' || 'handoffToMain' || 'stopSession' => true,
+          'sendInstruction' || 'handoffToMain' || 'stopSession' || 'setMicMuted' || 'setSpeakerMuted' => true,
           _ => null,
         };
       });
@@ -135,6 +141,7 @@ void main() {
       expect(st.privilegedReady, isTrue);
       expect(st.recommendedStreamWidth, 480);
       expect(st.recommendedStreamHeight, 1056);
+      expect(st.micPermissionGranted, isTrue);
 
       final probe = await channel.probe(
         accessToken: 'tok_a',
@@ -165,6 +172,8 @@ void main() {
         initialPackage: 'com.android.settings',
         allowSettings: true,
         uiContext: false,
+        voiceEnabled: true,
+        voicePlayback: false,
       );
       expect(started.ok, isTrue);
       expect(started.sessionId, 'sd_live_02');
@@ -181,6 +190,8 @@ void main() {
         'initialPackage': 'com.android.settings',
         'allowSettings': true,
         'uiContext': false,
+        'voiceEnabled': true,
+        'voicePlayback': false,
       });
 
       final task = await channel.runOnceTask(
@@ -197,6 +208,10 @@ void main() {
 
       expect(await channel.sendInstruction('继续下滑'), isTrue);
       expect(recorded.last.arguments, {'text': '继续下滑'});
+      expect(await channel.setMicMuted(true), isTrue);
+      expect(recorded.last.arguments, {'muted': true});
+      expect(await channel.setSpeakerMuted(false), isTrue);
+      expect(recorded.last.arguments, {'muted': false});
       expect(await channel.handoffToMain(), isTrue);
       expect(await channel.stopSession(), isTrue);
     });
@@ -248,6 +263,17 @@ void main() {
       final error = SkydiveEvent.fromMap({'type': 'error', 'code': 'rate_limit_exceeded', 'message': '限流'});
       expect(error, isA<SkydiveErrorEvent>());
       expect((error as SkydiveErrorEvent).code, 'rate_limit_exceeded');
+
+      final voiceState = SkydiveEvent.fromMap({
+        'type': 'voice_state',
+        'voiceEnabled': true,
+        'micMuted': true,
+        'speakerMuted': false,
+      });
+      expect(voiceState, isA<SkydiveVoiceStateEvent>());
+      expect((voiceState as SkydiveVoiceStateEvent).voiceEnabled, isTrue);
+      expect(voiceState.micMuted, isTrue);
+      expect(voiceState.speakerMuted, isFalse);
 
       final stopped = SkydiveEvent.fromMap({
         'type': 'stopped',
@@ -711,7 +737,93 @@ void main() {
       expect(await first, isTrue);
       expect(fakeChannel.startCount, 1);
     });
+
+    test('voice toggle enforces VoiceBridge permission flow and allows blank prompt in live voice mode', () async {
+      SharedPreferences.setMockInitialValues({});
+      final fakeVoice = _FakeVoiceBridge(VoicePermission.blocked);
+      final fakeChannel = _CountingStartSkydiveChannel();
+      final store = _MemoryCredStore(
+        const SkydiveCredentials(
+          accessToken: 'tok_voice',
+          accountId: 'acct_voice',
+          planType: 'pro',
+          expiresAt: 9999999999,
+        ),
+      );
+      final auth = SkydiveAuthService(store: store, nowUnixSecs: () => 1000);
+
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+          voiceBridgeProvider.overrideWithValue(fakeVoice),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.ensureLoaded();
+
+      // 1) Permanently blocked permission keeps voice disabled and exposes settings prompt.
+      expect(await ctrl.setVoiceEnabled(true), VoicePermission.blocked);
+      var st = container.read(skydiveStateProvider);
+      expect(st.voiceEnabled, isFalse);
+      expect(st.micPermissionBlocked, isTrue);
+      expect(st.voiceNotice, isNotNull);
+      await ctrl.openVoiceSettings();
+      expect(fakeVoice.settingsOpened, 1);
+
+      // 2) Granted permission persists voiceEnabled=true and allows starting with empty prompt.
+      fakeVoice.nextPermission = VoicePermission.granted;
+      expect(await ctrl.setVoiceEnabled(true), VoicePermission.granted);
+      st = container.read(skydiveStateProvider);
+      expect(st.voiceEnabled, isTrue);
+      expect(st.micPermissionBlocked, isFalse);
+
+      expect(await ctrl.startSession(prompt: ''), isTrue);
+      expect(fakeChannel.lastVoiceEnabled, isTrue);
+      expect(fakeChannel.lastVoicePlayback, isTrue);
+
+      // 3) Live mic/speaker mute controls forward to channel and update state.
+      expect(await ctrl.setMicMuted(true), isTrue);
+      expect(container.read(skydiveStateProvider).micMuted, isTrue);
+      expect(await ctrl.setSpeakerMuted(true), isTrue);
+      expect(container.read(skydiveStateProvider).speakerMuted, isTrue);
+    });
   });
+}
+
+class _FakeVoiceBridge implements VoiceBridge {
+  _FakeVoiceBridge(this.nextPermission);
+
+  VoicePermission nextPermission;
+  int settingsOpened = 0;
+
+  @override
+  Future<VoicePermission> requestPermission() async => nextPermission;
+
+  @override
+  Future<void> openSettings() async {
+    settingsOpened++;
+  }
+
+  @override
+  Future<VoiceCapabilities> capabilities() async => VoiceCapabilities.none;
+
+  @override
+  Stream<VoiceEvent> get events => const Stream<VoiceEvent>.empty();
+
+  @override
+  Future<void> startRecognizer({String? language}) async {}
+
+  @override
+  Future<void> startRecorder({required int maxSeconds}) async {}
+
+  @override
+  Future<Uint8List?> stop() async => null;
+
+  @override
+  Future<void> cancel() async {}
 }
 
 class _DelayedAuthService extends SkydiveAuthService {
@@ -725,6 +837,10 @@ class _DelayedAuthService extends SkydiveAuthService {
 
 class _CountingStartSkydiveChannel extends SkydiveChannel {
   int startCount = 0;
+  bool? lastVoiceEnabled;
+  bool? lastVoicePlayback;
+  final List<bool> micMuteCalls = [];
+  final List<bool> speakerMuteCalls = [];
 
   @override
   Stream<SkydiveEvent> get events => const Stream<SkydiveEvent>.empty();
@@ -743,9 +859,25 @@ class _CountingStartSkydiveChannel extends SkydiveChannel {
     String? initialPackage,
     bool allowSettings = false,
     bool uiContext = true,
+    bool voiceEnabled = false,
+    bool voicePlayback = true,
   }) async {
     startCount++;
+    lastVoiceEnabled = voiceEnabled;
+    lastVoicePlayback = voicePlayback;
     return const SkydiveStartResult(ok: true, sessionId: 'sd_once');
+  }
+
+  @override
+  Future<bool> setMicMuted(bool muted) async {
+    micMuteCalls.add(muted);
+    return true;
+  }
+
+  @override
+  Future<bool> setSpeakerMuted(bool muted) async {
+    speakerMuteCalls.add(muted);
+    return true;
   }
 }
 

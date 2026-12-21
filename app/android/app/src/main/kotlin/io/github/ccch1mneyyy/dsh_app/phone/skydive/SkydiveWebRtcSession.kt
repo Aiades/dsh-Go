@@ -1,6 +1,10 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.BuiltinAudioDecoderFactoryFactory
@@ -114,13 +118,56 @@ class SkydiveWebRtcSession(
     @Volatile
     private var keepaliveExecutor: ScheduledExecutorService? = null
 
-    fun createGatheredOfferSdp(iceGatherTimeoutMs: Long = 5_000L): String {
+    @Volatile
+    private var audioManager: AudioManager? = null
+
+    @Volatile
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    @Volatile
+    private var voiceEnabledFlag: Boolean = false
+
+    @Volatile
+    private var micMutedFlag: Boolean = false
+
+    @Volatile
+    private var speakerMutedFlag: Boolean = true
+
+    val isVoiceEnabled: Boolean get() = voiceEnabledFlag
+    val isMicMuted: Boolean get() = micMutedFlag
+    val isSpeakerMuted: Boolean get() = speakerMutedFlag
+
+    fun createGatheredOfferSdp(
+        iceGatherTimeoutMs: Long = 5_000L,
+        voiceEnabled: Boolean = false,
+        voicePlayback: Boolean = true,
+    ): String {
         check(!closed.get()) { "SkydiveWebRtcSession is closed" }
         check(peerConnection == null) { "Offer has already been created for this session" }
 
+        voiceEnabledFlag = voiceEnabled
+        micMutedFlag = false
+        speakerMutedFlag = if (voiceEnabled) !voicePlayback else true
+
         try {
             SilentAudioDeviceFactory.ensureWebRtcInitialized(appContext)
-            val adm = SilentAudioDeviceFactory.createSilentAudioDeviceModule(appContext)
+            if (voiceEnabled) {
+                requestVoiceAudioFocus()
+            }
+            val adm = if (voiceEnabled) {
+                SilentAudioDeviceFactory.createVoiceAudioDeviceModule(
+                    appContext = appContext,
+                    startMuted = false,
+                    voicePlayback = voicePlayback,
+                    onAudioError = { code, message ->
+                        if (!closed.get()) {
+                            listener.onError(code, message)
+                        }
+                    },
+                )
+            } else {
+                SilentAudioDeviceFactory.createSilentAudioDeviceModule(appContext)
+            }
             val encFactory = PassthroughH264EncoderFactory {
                 if (!closed.get()) {
                     listener.onKeyFrameRequested()
@@ -147,11 +194,11 @@ class SkydiveWebRtcSession(
             val pc = pcf.createPeerConnection(rtcConfig, pcObserver)
                 ?: throw IllegalStateException("PeerConnectionFactory.createPeerConnection returned null")
             peerConnection = pc
-            // Keep remote audio silently drained inside native WebRTC without opening AudioTrack.
-            pc.setAudioPlayout(false)
+            // In silent mode keep remote audio drained without opening AudioTrack; in voice mode honor voicePlayback.
+            pc.setAudioPlayout(if (voiceEnabled) voicePlayback else false)
 
             // Strict media section order: 1. m=audio, 2. m=video, 3. m=application.
-            val aSource = pcf.createAudioSource(MediaConstraints())
+            val aSource = pcf.createAudioSource(buildAudioConstraints(voiceEnabled))
             val aTrack = pcf.createAudioTrack(AUDIO_TRACK_ID, aSource)
             audioSource = aSource
             audioTrack = aTrack
@@ -301,6 +348,55 @@ class SkydiveWebRtcSession(
         )
     }
 
+    /**
+     * Toggles microphone mute without disabling the audio track so Skydive continues receiving
+     * its required 20ms Opus silence keepalive frames.
+     */
+    fun setMicMuted(muted: Boolean): Boolean {
+        val adm = synchronized(emitLock) {
+            if (closed.get() || !voiceEnabledFlag) return false
+            micMutedFlag = muted
+            audioDeviceModule
+        } ?: return false
+        return runCatching { adm.setMicrophoneMute(muted) }.isSuccess
+    }
+
+    /**
+     * Toggles remote model voice playout (speaker mute + PeerConnection audio playout).
+     */
+    fun setSpeakerMuted(muted: Boolean): Boolean {
+        val pair = synchronized(emitLock) {
+            if (closed.get() || !voiceEnabledFlag) return false
+            speakerMutedFlag = muted
+            audioDeviceModule to peerConnection
+        }
+        val (adm, pc) = pair
+        if (adm == null && pc == null) return false
+        val admOk = adm == null || runCatching { adm.setSpeakerMute(muted) }.isSuccess
+        val pcOk = pc == null || runCatching { pc.setAudioPlayout(!muted) }.isSuccess
+        return admOk && pcOk
+    }
+
+    private fun requestVoiceAudioFocus() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val am = appContext.getSystemService(AudioManager::class.java) ?: return
+        audioManager = am
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener { /* Keep live Skydive session alive across transient prompts. */ }
+            .build()
+        if (runCatching { am.requestAudioFocus(request) }.getOrNull() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            audioFocusRequest = request
+        } else {
+            runCatching { am.abandonAudioFocusRequest(request) }
+        }
+    }
+
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         connected.set(false)
@@ -316,6 +412,8 @@ class SkydiveWebRtcSession(
         var encFactory: PassthroughH264EncoderFactory? = null
         var adm: JavaAudioDeviceModule? = null
         var pcFactory: PeerConnectionFactory? = null
+        var focusToAbandon: AudioFocusRequest? = null
+        var amToAbandon: AudioManager? = null
 
         synchronized(emitLock) {
             keepaliveToStop = keepaliveExecutor
@@ -348,6 +446,11 @@ class SkydiveWebRtcSession(
             pcFactory = factory
             factory = null
 
+            focusToAbandon = audioFocusRequest
+            audioFocusRequest = null
+            amToAbandon = audioManager
+            audioManager = null
+
             latestFrame.set(null)
             packer.reset()
         }
@@ -372,6 +475,9 @@ class SkydiveWebRtcSession(
         encFactory?.let { runCatching { it.releaseResources() } }
         adm?.let { runCatching { it.release() } }
         pcFactory?.let { runCatching { it.dispose() } }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusToAbandon != null) {
+            runCatching { amToAbandon?.abandonAudioFocusRequest(focusToAbandon!!) }
+        }
     }
 
     private fun emitPackedFrame(packed: PackedFrame) {
@@ -612,6 +718,17 @@ class SkydiveWebRtcSession(
         private const val KEEPALIVE_POLL_MS = 50L
         private const val FPS_WINDOW_NS = 1_000_000_000L
         private val LINK_LOCAL_IPV6_REGEX = Regex("(?i)(?:^|\\s)fe[89ab][0-9a-f]:")
+
+        internal fun buildAudioConstraints(voiceEnabled: Boolean): MediaConstraints {
+            val constraints = MediaConstraints()
+            if (voiceEnabled) {
+                constraints.mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                constraints.mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                constraints.mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                constraints.mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            }
+            return constraints
+        }
 
         internal fun filterLinkLocalCandidates(sdp: String): String {
             val filtered = sdp.lineSequence()

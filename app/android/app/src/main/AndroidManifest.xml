@@ -308,7 +308,7 @@
         <service
             android:name=".phone.skydive.SkydiveProjectionService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
         <service
             android:name=".tile.NewChatTileService"
             android:exported="true"

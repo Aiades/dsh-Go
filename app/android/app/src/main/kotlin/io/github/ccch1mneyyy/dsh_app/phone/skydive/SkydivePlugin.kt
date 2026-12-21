@@ -171,6 +171,18 @@ class SkydivePlugin :
             "handoffToMain" -> runAsync(shortControl = true, result = result) {
                 controller.handoffToMain()
             }
+            "setMicMuted" -> {
+                val muted = call.argument<Boolean>("muted") == true
+                runAsync(shortControl = true, result = result) {
+                    controller.setMicMuted(muted)
+                }
+            }
+            "setSpeakerMuted" -> {
+                val muted = call.argument<Boolean>("muted") == true
+                runAsync(shortControl = true, result = result) {
+                    controller.setSpeakerMuted(muted)
+                }
+            }
             "stopSession" -> runAsync(shortControl = true, result = result) {
                 controller.stopSession("user_stopped")
             }
@@ -198,6 +210,8 @@ class SkydivePlugin :
             initialPackage = call.argument<String>("initialPackage"),
             allowSettings = call.argument<Boolean>("allowSettings") == true,
             uiContext = call.argument<Boolean>("uiContext") != false,
+            voiceEnabled = call.argument<Boolean>("voiceEnabled") == true,
+            voicePlayback = call.argument<Boolean>("voicePlayback") != false,
         )
     }
 

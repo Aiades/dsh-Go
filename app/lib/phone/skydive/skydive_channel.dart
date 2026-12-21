@@ -79,6 +79,10 @@ class SkydiveNativeStatus {
     this.deviceHeight = 0,
     this.recommendedStreamWidth = 0,
     this.recommendedStreamHeight = 0,
+    this.micPermissionGranted = false,
+    this.voiceEnabled = false,
+    this.micMuted = false,
+    this.speakerMuted = true,
     this.error,
   });
 
@@ -92,7 +96,11 @@ class SkydiveNativeStatus {
       deviceWidth = 0,
       deviceHeight = 0,
       recommendedStreamWidth = 0,
-      recommendedStreamHeight = 0;
+      recommendedStreamHeight = 0,
+      micPermissionGranted = false,
+      voiceEnabled = false,
+      micMuted = false,
+      speakerMuted = true;
 
   factory SkydiveNativeStatus.fromMap(Map<Object?, Object?> map) => SkydiveNativeStatus(
     ready: true,
@@ -105,6 +113,10 @@ class SkydiveNativeStatus {
     deviceHeight: _int(map['deviceHeight']) ?? 0,
     recommendedStreamWidth: _int(map['recommendedStreamWidth']) ?? 0,
     recommendedStreamHeight: _int(map['recommendedStreamHeight']) ?? 0,
+    micPermissionGranted: _flag(map['micPermissionGranted']),
+    voiceEnabled: _flag(map['voiceEnabled']),
+    micMuted: _flag(map['micMuted']),
+    speakerMuted: map.containsKey('speakerMuted') ? _flag(map['speakerMuted']) : true,
     error: _text(map['error']),
   );
 
@@ -118,6 +130,10 @@ class SkydiveNativeStatus {
   final int deviceHeight;
   final int recommendedStreamWidth;
   final int recommendedStreamHeight;
+  final bool micPermissionGranted;
+  final bool voiceEnabled;
+  final bool micMuted;
+  final bool speakerMuted;
   final String? error;
 }
 
@@ -237,6 +253,11 @@ sealed class SkydiveEvent {
         code: _text(raw['code']) ?? _text(raw['errorCode']) ?? 'error',
         message: _text(raw['message']) ?? _text(raw['errorMessage']) ?? '未知错误',
       ),
+      'voice_state' => SkydiveVoiceStateEvent(
+        voiceEnabled: _flag(raw['voiceEnabled']),
+        micMuted: _flag(raw['micMuted']),
+        speakerMuted: raw.containsKey('speakerMuted') ? _flag(raw['speakerMuted']) : true,
+      ),
       'stopped' => SkydiveStoppedEvent(
         reason: _text(raw['reason']) ?? _text(raw['stopReason']) ?? 'stopped',
         completed: _flag(raw['completed']),
@@ -322,6 +343,18 @@ final class SkydiveErrorEvent extends SkydiveEvent {
 
   final String code;
   final String message;
+}
+
+final class SkydiveVoiceStateEvent extends SkydiveEvent {
+  const SkydiveVoiceStateEvent({
+    required this.voiceEnabled,
+    required this.micMuted,
+    required this.speakerMuted,
+  });
+
+  final bool voiceEnabled;
+  final bool micMuted;
+  final bool speakerMuted;
 }
 
 final class SkydiveStoppedEvent extends SkydiveEvent {
@@ -418,6 +451,8 @@ class SkydiveChannel {
     String? initialPackage,
     bool allowSettings = false,
     bool uiContext = true,
+    bool voiceEnabled = false,
+    bool voicePlayback = true,
   }) async {
     try {
       final args = _sessionArgs(
@@ -433,6 +468,8 @@ class SkydiveChannel {
         initialPackage: initialPackage,
         allowSettings: allowSettings,
         uiContext: uiContext,
+        voiceEnabled: voiceEnabled,
+        voicePlayback: voicePlayback,
       );
       final raw = await _methods.invokeMethod<Object?>('startSession', args);
       if (raw is bool) return SkydiveStartResult(ok: raw);
@@ -465,6 +502,8 @@ class SkydiveChannel {
     String? initialPackage,
     bool allowSettings = false,
     bool uiContext = true,
+    bool voiceEnabled = false,
+    bool voicePlayback = true,
   }) async {
     try {
       final args = _sessionArgs(
@@ -480,6 +519,8 @@ class SkydiveChannel {
         initialPackage: initialPackage,
         allowSettings: allowSettings,
         uiContext: uiContext,
+        voiceEnabled: voiceEnabled,
+        voicePlayback: voicePlayback,
       );
       final raw = await _methods.invokeMapMethod<Object?, Object?>('runOnceTask', args);
       if (raw == null) {
@@ -512,6 +553,10 @@ class SkydiveChannel {
 
   Future<bool> handoffToMain() => _invokeBool('handoffToMain');
 
+  Future<bool> setMicMuted(bool muted) => _invokeBool('setMicMuted', {'muted': muted});
+
+  Future<bool> setSpeakerMuted(bool muted) => _invokeBool('setSpeakerMuted', {'muted': muted});
+
   Future<bool> stopSession() => _invokeBool('stopSession');
 
   Future<bool> _invokeBool(String method, [Map<String, Object?>? args]) async {
@@ -540,6 +585,8 @@ class SkydiveChannel {
     String? initialPackage,
     required bool allowSettings,
     required bool uiContext,
+    required bool voiceEnabled,
+    required bool voicePlayback,
   }) {
     final resolvedModel = (model != null && model.trim().isNotEmpty) ? model.trim() : speed.defaultModel;
     final trimmedPkg = initialPackage?.trim();
@@ -556,6 +603,8 @@ class SkydiveChannel {
       if (trimmedPkg != null && trimmedPkg.isNotEmpty) 'initialPackage': trimmedPkg,
       'allowSettings': allowSettings,
       'uiContext': uiContext,
+      'voiceEnabled': voiceEnabled,
+      'voicePlayback': voicePlayback,
     };
   }
 }

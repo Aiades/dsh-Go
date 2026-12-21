@@ -28,6 +28,7 @@ import '../settings/background_guide_page.dart';
 import '../settings/index/spots.dart';
 import '../settings/index/spot_anchor.dart';
 import '../common/list_page_row.dart';
+import '../common/status_chip.dart';
 import '../common/overview_card.dart';
 import '../features/feature_kit.dart';
 import '../shell/page_frame.dart';
@@ -1225,23 +1226,34 @@ class _SkydiveEntryCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (creds, enabled, active) = ref.watch(
-      skydiveStateProvider.select((s) => (s.credentials, s.useAsExperimentalChannel, s.sessionActive)),
+    final (creds, enabled, active, voiceEnabled) = ref.watch(
+      skydiveStateProvider.select(
+        (s) => (s.credentials, s.useAsExperimentalChannel, s.sessionActive, s.voiceEnabled),
+      ),
     );
     final subtitle = active
-        ? '实时会话运行中 · 点击查看与控制'
+        ? (voiceEnabled ? '实时语音控屏运行中 · 点击控制' : '实时会话运行中 · 点击查看与控制')
         : enabled && creds != null
-        ? '已启用实验渠道 · ${creds.email ?? creds.planLabel}'
+        ? '${voiceEnabled ? '实时语音已就绪' : '已启用实验渠道'} · ${creds.email ?? creds.planLabel}'
         : creds != null
         ? '已登录（${creds.planLabel}）· 点击进入实验室'
         : '未登录 ChatGPT · 点击进入实验室';
+    final (chipTone, chipLabel) = active
+        ? (StatusTone.ok, '运行中')
+        : enabled && creds != null
+        ? (StatusTone.ok, voiceEnabled ? '语音已开' : '已启用')
+        : creds != null
+        ? (StatusTone.idle, creds.planLabel)
+        : (StatusTone.idle, '实验性');
     return ListPageCard(
       children: [
         ListPageRow(
           key: const ValueKey('phone-skydive-entry'),
-          icon: AppIcons.running,
+          icon: voiceEnabled ? AppIcons.voice : AppIcons.running,
           title: 'Skydive 实时视觉渠道（实验性）',
           subtitle: subtitle,
+          trailing: StatusChip(tone: chipTone, label: chipLabel),
+          chevron: true,
           onTap: onTap,
         ),
       ],
