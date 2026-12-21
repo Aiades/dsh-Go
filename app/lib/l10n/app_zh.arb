@@ -16766,7 +16766,9 @@
     }
   },
   "skydiveSetUpScreen": "需要特权通道，点按配置或切换方式",
-  "skydiveChannel": "语音与互动",
+  "skydiveCoreChannel": "核心通道",
+  "skydiveVisualFeedback": "屏幕视觉反馈",
+  "skydiveConnectingHint": "正在建立低延迟视频与控制通道…",
   "skydiveExperiment": "手机任务优先使用 Skydive",
   "skydiveExperimentHint": "常规手机任务会先尝试由 Skydive 执行",
   "skydiveVoice": "实时语音",

@@ -49842,11 +49842,23 @@ abstract class L10n {
   /// **'需要特权通道，点按配置或切换方式'**
   String get skydiveSetUpScreen;
 
-  /// No description provided for @skydiveChannel.
+  /// No description provided for @skydiveCoreChannel.
   ///
   /// In zh, this message translates to:
-  /// **'语音与互动'**
-  String get skydiveChannel;
+  /// **'核心通道'**
+  String get skydiveCoreChannel;
+
+  /// No description provided for @skydiveVisualFeedback.
+  ///
+  /// In zh, this message translates to:
+  /// **'屏幕视觉反馈'**
+  String get skydiveVisualFeedback;
+
+  /// No description provided for @skydiveConnectingHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在建立低延迟视频与控制通道…'**
+  String get skydiveConnectingHint;
 
   /// No description provided for @skydiveExperiment.
   ///

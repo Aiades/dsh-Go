@@ -28646,7 +28646,13 @@ class L10nEn extends L10n {
   String get skydiveSetUpScreen => 'Tap to set up privileged access or switch modes.';
 
   @override
-  String get skydiveChannel => 'Voice and interaction';
+  String get skydiveCoreChannel => 'Core channel';
+
+  @override
+  String get skydiveVisualFeedback => 'On-screen feedback';
+
+  @override
+  String get skydiveConnectingHint => 'Establishing video and control channel…';
 
   @override
   String get skydiveExperiment => 'Prefer Skydive for phone tasks';

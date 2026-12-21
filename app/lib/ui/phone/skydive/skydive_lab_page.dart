@@ -12,6 +12,7 @@ import '../../../state/skydive_state.dart';
 import '../../common/app_sheet.dart';
 import '../../common/brief_notice.dart';
 import '../../common/capsule_chip.dart';
+import '../../common/edge_fade.dart';
 import '../../common/expand_reveal.dart';
 import '../../common/fluid_bits.dart';
 import '../../common/list_page_row.dart';
@@ -20,6 +21,7 @@ import '../../common/scroll_edge_fade.dart';
 import '../../common/segmented_pill.dart';
 import '../../common/smooth_size.dart';
 import '../../common/status_chip.dart';
+import '../../common/text_shimmer.dart';
 import '../../shell/page_frame.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/theme.dart';
@@ -456,7 +458,7 @@ String _captureModeShortLabel(BuildContext context, SkydiveCaptureMode mode) => 
   SkydiveCaptureMode.mainA11y => context.l10n.skydiveAccessibility,
 };
 
-class _SoftField extends StatelessWidget {
+class _SoftField extends StatefulWidget {
   const _SoftField({
     required this.controller,
     required this.hintText,
@@ -476,42 +478,55 @@ class _SoftField extends StatelessWidget {
   final ValueChanged<String>? onChanged;
 
   @override
+  State<_SoftField> createState() => _SoftFieldState();
+}
+
+class _SoftFieldState extends State<_SoftField> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final dark = theme.brightness == Brightness.dark;
     final fill = dark
-        ? scheme.onSurface.withValues(alpha: 0.06)
-        : scheme.surfaceContainerHighest.withValues(alpha: 0.55);
+        ? scheme.onSurface.withValues(alpha: _focused ? 0.08 : 0.06)
+        : scheme.surfaceContainerHighest.withValues(alpha: _focused ? 0.72 : 0.55);
     final hairline = scheme.outlineVariant.withValues(alpha: dark ? 0.35 : 0.45);
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        color: fill,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: AppShape.radiusMd,
-          side: BorderSide(color: hairline, width: 0.5),
-        ),
-      ),
-      child: TextField(
-        controller: controller,
-        minLines: minLines,
-        maxLines: maxLines,
-        textInputAction: textInputAction,
-        onSubmitted: onSubmitted,
-        onChanged: onChanged,
-        style: theme.textTheme.bodyMedium,
-        decoration: InputDecoration(
-          filled: false,
-          hintText: hintText,
-          hintStyle: theme.textTheme.bodyMedium?.copyWith(color: DshColors.of(context).textTertiary),
-          border: InputBorder.none,
-          enabledBorder: InputBorder.none,
-          focusedBorder: OutlineInputBorder(
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onFocusChange: (focused) {
+        if (focused != _focused) setState(() => _focused = focused);
+      },
+      child: AnimatedContainer(
+        duration: AppMotion.of(context, AppMotion.quick),
+        curve: AppMotion.std,
+        decoration: ShapeDecoration(
+          color: fill,
+          shape: RoundedSuperellipseBorder(
             borderRadius: AppShape.radiusMd,
-            borderSide: BorderSide(color: scheme.primary),
+            side: BorderSide(color: _focused ? scheme.primary : hairline, width: _focused ? 1.25 : 0.5),
           ),
-          isDense: true,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        ),
+        child: TextField(
+          controller: widget.controller,
+          minLines: widget.minLines,
+          maxLines: widget.maxLines,
+          textInputAction: widget.textInputAction,
+          onSubmitted: widget.onSubmitted,
+          onChanged: widget.onChanged,
+          style: theme.textTheme.bodyMedium,
+          decoration: InputDecoration(
+            filled: false,
+            hintText: widget.hintText,
+            hintStyle: theme.textTheme.bodyMedium?.copyWith(color: DshColors.of(context).textTertiary),
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          ),
         ),
       ),
     );
@@ -666,7 +681,8 @@ class _ChannelVoiceSection extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ListPageCard(
-          title: context.l10n.skydiveChannel,
+          key: const ValueKey('skydive-core-channel-card'),
+          title: context.l10n.skydiveCoreChannel,
           children: [
             MergeSemantics(
               child: ListPageRow(
@@ -710,6 +726,25 @@ class _ChannelVoiceSection extends ConsumerWidget {
                 ),
               ),
             ),
+          ],
+        ),
+        if (state.voiceNotice case final notice? when notice.isNotEmpty) ...[
+          _noteGap,
+          PhoneNote(
+            tone: NoteTone.warn,
+            icon: AppIcons.voice,
+            text: notice,
+            margin: _noteMargin,
+            action: state.micPermissionBlocked
+                ? FixButton(label: context.l10n.skydiveOpenSettings, onPressed: onOpenVoiceSettings)
+                : null,
+          ),
+        ],
+        _sectionGap,
+        ListPageCard(
+          key: const ValueKey('skydive-visual-feedback-card'),
+          title: context.l10n.skydiveVisualFeedback,
+          children: [
             MergeSemantics(
               child: ListPageRow(
                 title: context.l10n.skydiveDraw,
@@ -748,7 +783,7 @@ class _ChannelVoiceSection extends ConsumerWidget {
                 subtitle: context.l10n.skydivePointerHint,
                 subtitleMaxLines: 2,
                 onTap: () => togglePointer(!state.pointerEnabled),
-                trailing: Switch.adaptive(
+                trailing: Switch(
                   key: const ValueKey('skydive-pointer-switch'),
                   value: state.pointerEnabled,
                   onChanged: feelToggle(togglePointer),
@@ -761,7 +796,7 @@ class _ChannelVoiceSection extends ConsumerWidget {
                 subtitle: context.l10n.skydiveEdgeGlowHint,
                 subtitleMaxLines: 2,
                 onTap: () => toggleGlow(!edgeGlow),
-                trailing: Switch.adaptive(
+                trailing: Switch(
                   key: const ValueKey('skydive-edge-glow-switch'),
                   value: edgeGlow,
                   onChanged: feelToggle(toggleGlow),
@@ -770,18 +805,6 @@ class _ChannelVoiceSection extends ConsumerWidget {
             ),
           ],
         ),
-        if (state.voiceNotice case final notice? when notice.isNotEmpty) ...[
-          _noteGap,
-          PhoneNote(
-            tone: NoteTone.warn,
-            icon: AppIcons.voice,
-            text: notice,
-            margin: _noteMargin,
-            action: state.micPermissionBlocked
-                ? FixButton(label: context.l10n.skydiveOpenSettings, onPressed: onOpenVoiceSettings)
-                : null,
-          ),
-        ],
         if (overlayNeedsPermission) ...[
           _noteGap,
           PhoneNote(
@@ -1020,21 +1043,28 @@ class _ProbeCard extends ConsumerWidget {
               ? StatusChip(tone: StatusTone.busy, label: context.l10n.skydiveTesting)
               : FixButton(label: context.l10n.skydiveCheck, onPressed: onProbe),
         ),
-        if (result != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                StatusChip(
-                  tone: result.ok ? StatusTone.ok : StatusTone.error,
-                  label: result.ok ? context.l10n.skydivePassed : context.l10n.skydiveFailed,
+        ExpandReveal(
+          open: result != null,
+          child: result == null
+              ? const SizedBox.shrink()
+              : FluidFadeIn(
+                  key: ValueKey((result.ok, result.sessionId, result.errorCode, result.handshakeMs)),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        StatusChip(
+                          tone: result.ok ? StatusTone.ok : StatusTone.error,
+                          label: result.ok ? context.l10n.skydivePassed : context.l10n.skydiveFailed,
+                        ),
+                        const SizedBox(height: 6),
+                        _buildResultDetail(context, result, colors),
+                      ],
+                    ),
+                  ),
                 ),
-                const SizedBox(height: 6),
-                _buildResultDetail(context, result, colors),
-              ],
-            ),
-          ),
+        ),
       ],
     );
   }

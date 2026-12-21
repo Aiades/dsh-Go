@@ -99,6 +99,13 @@ class _LiveControlSection extends ConsumerWidget {
       _ => (StatusTone.idle, l10n.commonRunning),
     };
     final paused = state.phase == 'paused_safety';
+    final connecting = state.active && (state.phase == 'starting' || state.phase == 'connecting');
+    final reconnecting = state.active && state.phase == 'reconnecting';
+    final statusNotice = switch (state.reconnect) {
+      final notice? when notice.isNotEmpty => (notice, colors.warning, reconnecting),
+      _ when connecting => (l10n.skydiveConnectingHint, colors.textTertiary, true),
+      _ => null,
+    };
     return ListPageCard(
       children: [
         ListPageRow(
@@ -157,19 +164,59 @@ class _LiveControlSection extends ConsumerWidget {
                       _noteGap,
                     ],
                     if (state.confirm case final confirm?) ...[FluidFadeIn(child: _ConfirmCard(confirm)), _noteGap],
-                    if (state.reconnect case final notice? when notice.isNotEmpty) ...[
-                      Text(notice, style: theme.textTheme.bodySmall?.copyWith(color: colors.warning)),
+                    if (statusNotice case (final notice, final color, final shimmer)) ...[
+                      FluidTextSwap(
+                        value: notice,
+                        child: TextShimmer(
+                          notice,
+                          active: shimmer,
+                          exclusive: true,
+                          style: theme.textTheme.bodySmall?.copyWith(color: color),
+                        ),
+                      ),
                       _noteGap,
                     ],
                   ],
                 ),
               ),
-              if (!state.active) _TaskComposer(controller: taskController, voice: state.voice, onStart: onStart),
+              SmoothSize(
+                duration: AppMotion.of(context, AppMotion.standard),
+                alignment: AlignmentDirectional.topStart,
+                curve: AppMotion.collapseCurve,
+                child: AnimatedSwitcher(
+                  duration: AppMotion.of(context, AppMotion.standard),
+                  reverseDuration: AppMotion.of(context, AppMotion.quick),
+                  switchInCurve: AppMotion.enter,
+                  switchOutCurve: AppMotion.exit,
+                  layoutBuilder: (current, previous) => Stack(
+                    alignment: AlignmentDirectional.topCenter,
+                    children: [
+                      for (final old in previous) ExcludeSemantics(child: IgnorePointer(child: old)),
+                      ?current,
+                    ],
+                  ),
+                  child: state.active
+                      ? Column(
+                          key: const ValueKey('skydive-active-controls'),
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const _LiveActions(),
+                            _FollowUp(
+                              controller: followUpController,
+                              ready: state.phase == 'streaming' || paused,
+                              paused: paused,
+                            ),
+                          ],
+                        )
+                      : _TaskComposer(
+                          key: const ValueKey('skydive-idle-composer'),
+                          controller: taskController,
+                          voice: state.voice,
+                          onStart: onStart,
+                        ),
+                ),
+              ),
               if (!state.active) const _SessionMessages(key: ValueKey('skydive-transcript')),
-              if (state.active) ...[
-                const _LiveActions(),
-                _FollowUp(controller: followUpController, ready: state.phase == 'streaming' || paused, paused: paused),
-              ],
               if (state.error case final error? when error.isNotEmpty) ...[
                 _noteGap,
                 Text(_sessionError(l10n, error), style: theme.textTheme.bodySmall?.copyWith(color: colors.danger)),
@@ -191,7 +238,7 @@ class _LiveControlSection extends ConsumerWidget {
 }
 
 class _TaskComposer extends StatelessWidget {
-  const _TaskComposer({required this.controller, required this.voice, required this.onStart});
+  const _TaskComposer({super.key, required this.controller, required this.voice, required this.onStart});
   final TextEditingController controller;
   final bool voice;
   final VoidCallback? onStart;
@@ -200,6 +247,11 @@ class _TaskComposer extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final hint = voice ? l10n.skydiveVoiceSubtitle : l10n.skydiveSubtitle;
+    final prompts = [
+      (l10n.skydivePromptBattery, l10n.skydivePromptBattery),
+      (l10n.skydiveBrowser, l10n.skydivePromptBrowser),
+      (l10n.skydiveVersion, l10n.skydivePromptVersion),
+    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -215,27 +267,29 @@ class _TaskComposer extends StatelessWidget {
           builder: (context, value, _) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final (label, prompt) in [
-                    (l10n.skydivePromptBattery, l10n.skydivePromptBattery),
-                    (l10n.skydiveBrowser, l10n.skydivePromptBrowser),
-                    (l10n.skydiveVersion, l10n.skydivePromptVersion),
-                  ])
-                    Tooltip(
-                      message: prompt,
-                      child: CapsuleChoiceChip(
-                        label: label,
-                        selected: value.text == prompt,
-                        onSelected: () => controller.value = TextEditingValue(
-                          text: prompt,
-                          selection: TextSelection.collapsed(offset: prompt.length),
+              HorizontalEdgeFade(
+                child: SingleChildScrollView(
+                  key: const ValueKey('skydive-prompt-strip'),
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < prompts.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 6),
+                        Tooltip(
+                          message: prompts[i].$2,
+                          child: CapsuleChoiceChip(
+                            label: prompts[i].$1,
+                            selected: value.text == prompts[i].$2,
+                            onSelected: () => controller.value = TextEditingValue(
+                              text: prompts[i].$2,
+                              selection: TextSelection.collapsed(offset: prompts[i].$2.length),
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
-                ],
+                      ],
+                    ],
+                  ),
+                ),
               ),
               const SizedBox(height: 10),
               Pressable(
@@ -302,17 +356,21 @@ class _ConfirmCard extends ConsumerWidget {
               alignment: WrapAlignment.end,
               spacing: 8,
               children: [
-                FilledButton.tonal(
-                  key: const ValueKey('skydive-confirm-deny'),
-                  style: _capsuleButtonStyle(compact: true),
-                  onPressed: () => ctrl.resolveConfirm(false, commandId: confirm.commandId),
-                  child: Text(l10n.skydiveDeny),
+                Pressable(
+                  child: FilledButton.tonal(
+                    key: const ValueKey('skydive-confirm-deny'),
+                    style: _capsuleButtonStyle(compact: true),
+                    onPressed: () => ctrl.resolveConfirm(false, commandId: confirm.commandId),
+                    child: Text(l10n.skydiveDeny),
+                  ),
                 ),
-                FilledButton(
-                  key: const ValueKey('skydive-confirm-allow'),
-                  style: _capsuleButtonStyle(compact: true),
-                  onPressed: () => ctrl.resolveConfirm(true, commandId: confirm.commandId),
-                  child: Text(l10n.skydiveApprove),
+                Pressable(
+                  child: FilledButton(
+                    key: const ValueKey('skydive-confirm-allow'),
+                    style: _capsuleButtonStyle(compact: true),
+                    onPressed: () => ctrl.resolveConfirm(true, commandId: confirm.commandId),
+                    child: Text(l10n.skydiveApprove),
+                  ),
                 ),
               ],
             ),
@@ -342,6 +400,7 @@ class _LiveActions extends ConsumerWidget {
       backgroundColor: muted ? colors.warningContainer : null,
       foregroundColor: muted ? colors.onWarningContainer : null,
     );
+    final iconDuration = AppMotion.of(context, AppMotion.quick);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Wrap(
@@ -349,35 +408,59 @@ class _LiveActions extends ConsumerWidget {
         runSpacing: 4,
         children: [
           if (state.voice) ...[
-            FilledButton.tonalIcon(
-              key: const ValueKey('skydive-mic-mute-button'),
-              onPressed: () => ctrl.setMicMuted(!state.mic),
-              style: audioStyle(state.mic),
-              icon: Icon(state.mic ? AppIcons.micMuted : AppIcons.voice, size: 16),
-              label: Text(state.mic ? l10n.skydiveMuted : l10n.skydiveMic),
+            Pressable(
+              child: FilledButton.tonalIcon(
+                key: const ValueKey('skydive-mic-mute-button'),
+                onPressed: () => ctrl.setMicMuted(!state.mic),
+                style: audioStyle(state.mic),
+                icon: AnimatedSwitcher(
+                  duration: iconDuration,
+                  switchInCurve: AppMotion.enter,
+                  switchOutCurve: AppMotion.exit,
+                  child: Icon(state.mic ? AppIcons.micMuted : AppIcons.voice, key: ValueKey(state.mic), size: 16),
+                ),
+                label: Text(state.mic ? l10n.skydiveMuted : l10n.skydiveMic),
+              ),
             ),
-            FilledButton.tonalIcon(
-              key: const ValueKey('skydive-speaker-mute-button'),
-              onPressed: () => ctrl.setSpeakerMuted(!state.speaker),
-              style: audioStyle(state.speaker),
-              icon: const Icon(AppIcons.readAloud, size: 16),
-              label: Text(state.speaker ? l10n.skydiveSpeakerOff : l10n.skydiveSpeakerOn),
+            Pressable(
+              child: FilledButton.tonalIcon(
+                key: const ValueKey('skydive-speaker-mute-button'),
+                onPressed: () => ctrl.setSpeakerMuted(!state.speaker),
+                style: audioStyle(state.speaker),
+                icon: AnimatedSwitcher(
+                  duration: iconDuration,
+                  switchInCurve: AppMotion.enter,
+                  switchOutCurve: AppMotion.exit,
+                  child: Opacity(
+                    key: ValueKey(state.speaker),
+                    opacity: state.speaker ? 0.55 : 1,
+                    child: const Icon(AppIcons.readAloud, size: 16),
+                  ),
+                ),
+                label: Text(state.speaker ? l10n.skydiveSpeakerOff : l10n.skydiveSpeakerOn),
+              ),
             ),
-            FilledButton.tonalIcon(
-              key: const ValueKey('skydive-audio-clear-button'),
-              onPressed: ctrl.sendAudioClear,
-              style: _capsuleButtonStyle(compact: true),
-              icon: const Icon(AppIcons.stop, size: 15),
-              label: Text(l10n.skydiveInterrupt),
+            Pressable(
+              child: FilledButton.tonalIcon(
+                key: const ValueKey('skydive-audio-clear-button'),
+                onPressed: ctrl.sendAudioClear,
+                style: _capsuleButtonStyle(compact: true),
+                icon: const Icon(AppIcons.stop, size: 15),
+                label: Text(l10n.skydiveInterrupt),
+              ),
             ),
           ],
           if (state.count > 0)
-            FilledButton.tonalIcon(
-              key: const ValueKey('skydive-clear-annotations-button'),
-              onPressed: ctrl.clearAnnotations,
-              style: _capsuleButtonStyle(compact: true),
-              icon: const Icon(AppIcons.clearAll, size: 16),
-              label: Text(l10n.skydiveClearDrawings(state.count)),
+            FluidFadeIn(
+              child: Pressable(
+                child: FilledButton.tonalIcon(
+                  key: const ValueKey('skydive-clear-annotations-button'),
+                  onPressed: ctrl.clearAnnotations,
+                  style: _capsuleButtonStyle(compact: true),
+                  icon: const Icon(AppIcons.clearAll, size: 16),
+                  label: Text(l10n.skydiveClearDrawings(state.count)),
+                ),
+              ),
             ),
         ],
       ),
@@ -439,12 +522,18 @@ class _FollowUpState extends ConsumerState<_FollowUp> {
         const SizedBox(width: 8),
         ValueListenableBuilder(
           valueListenable: widget.controller,
-          builder: (context, value, _) => IconButton.filled(
-            key: const ValueKey('skydive-send'),
-            tooltip: l10n.commonSend,
-            onPressed: widget.ready && !_sending && value.text.trim().isNotEmpty ? _send : null,
-            icon: const Icon(AppIcons.send),
-          ),
+          builder: (context, value, _) {
+            final canSend = widget.ready && !_sending && value.text.trim().isNotEmpty;
+            return Pressable(
+              enabled: canSend,
+              child: IconButton.filled(
+                key: const ValueKey('skydive-send'),
+                tooltip: l10n.commonSend,
+                onPressed: canSend ? _send : null,
+                icon: const Icon(AppIcons.send),
+              ),
+            );
+          },
         ),
       ],
     );

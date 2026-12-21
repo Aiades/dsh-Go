@@ -184,6 +184,22 @@ class _LabFakeChannel extends SkydiveChannel {
   }
 
   @override
+  Future<SkydiveProbeResult> probe({
+    required String accessToken,
+    String? accountId,
+    SkydiveSpeed speed = SkydiveSpeed.standard,
+    SkydiveReasoning reasoning = SkydiveReasoning.low,
+    String? model,
+  }) async => const SkydiveProbeResult(
+    ok: true,
+    sessionId: 'sd_probe_1',
+    handshakeMs: 112,
+    iceMs: 48,
+    sessionCreatedMs: 190,
+    rttMs: 36,
+  );
+
+  @override
   Future<bool> stopSession() async {
     stopCalls++;
     return true;
@@ -645,5 +661,48 @@ void main() {
     expect(channel.stopCalls, 1);
     expect(find.byKey(const ValueKey('skydive-confirm-card')), findsNothing);
     expect(find.byKey(const ValueKey('skydive-account-button')).hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('splits core channel and visual feedback cards with horizontal prompt strip and probe reveal', (
+    tester,
+  ) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream);
+    await _pumpLab(
+      tester,
+      channel: channel,
+      voice: _LabFakeVoiceBridge(VoicePermission.granted),
+      animations: true,
+      creds: const SkydiveCredentials(
+        accessToken: 'tok_split',
+        accountId: 'acct_split',
+        planType: 'plus',
+        expiresAt: 9999999999,
+      ),
+    );
+
+    // 2 focused cards replace the single 7-switch card.
+    final coreCard = find.byKey(const ValueKey('skydive-core-channel-card'));
+    final visualCard = find.byKey(const ValueKey('skydive-visual-feedback-card'));
+    expect(coreCard, findsOneWidget);
+    expect(visualCard, findsOneWidget);
+    expect(find.text('核心通道'), findsOneWidget);
+    expect(find.text('屏幕视觉反馈'), findsOneWidget);
+    expect(find.descendant(of: coreCard, matching: find.byKey(const ValueKey('skydive-voice-switch'))), findsOneWidget);
+    expect(find.descendant(of: visualCard, matching: find.byKey(const ValueKey('skydive-drawing-switch'))), findsOneWidget);
+    expect(find.descendant(of: visualCard, matching: find.byKey(const ValueKey('skydive-pointer-switch'))), findsOneWidget);
+    expect(find.descendant(of: visualCard, matching: find.byKey(const ValueKey('skydive-edge-glow-switch'))), findsOneWidget);
+
+    // Prompt chips live in a single horizontal strip.
+    final promptStrip = find.byKey(const ValueKey('skydive-prompt-strip'));
+    expect(promptStrip, findsOneWidget);
+    expect(tester.widget<SingleChildScrollView>(promptStrip).scrollDirection, Axis.horizontal);
+
+    // Probe card expands its result smoothly on tap.
+    await tester.tap(find.text('自检'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接正常'), findsOneWidget);
+    expect(find.textContaining('sd_probe_1'), findsOneWidget);
   });
 }

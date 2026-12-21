@@ -27266,7 +27266,13 @@ class L10nZh extends L10n {
   String get skydiveSetUpScreen => '需要特权通道，点按配置或切换方式';
 
   @override
-  String get skydiveChannel => '语音与互动';
+  String get skydiveCoreChannel => '核心通道';
+
+  @override
+  String get skydiveVisualFeedback => '屏幕视觉反馈';
+
+  @override
+  String get skydiveConnectingHint => '正在建立低延迟视频与控制通道…';
 
   @override
   String get skydiveExperiment => '手机任务优先使用 Skydive';
