@@ -285,4 +285,166 @@ class SkydiveAnnotationTest {
         assertEquals(SkydiveAnnotationStore.ApplyResult.Ok(1, changed = true), eraseRes)
         assertEquals("far_lbl", store.snapshot().first.single().id)
     }
+
+    @Test fun identicalAnchoredCalloutsRefreshInPlaceWithoutStackingDuplicates() {
+        var now = 1_000L
+        val store = SkydiveAnnotationStore { now }
+        store.applyCommand(
+            "lbl_1",
+            SkydiveCommand.DrawLabel(id = "a", at = SkydivePoint(0.2, 0.3), text = "点击这里！"),
+            480,
+            1056,
+        )
+        val first = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        now += 900L
+        // Different id and slightly shifted anchor, same normalized text within 3500ms -> updates in place.
+        store.applyCommand(
+            "lbl_2",
+            SkydiveCommand.DrawLabel(id = "b", at = SkydivePoint(0.24, 0.32), text = "点击这里"),
+            480,
+            1056,
+        )
+        assertEquals(1, store.count())
+        val updated = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        assertEquals("preserves original start so bubble does not flash", first.start, updated.start)
+        assertEquals(SkydivePoint(0.24, 0.32), updated.at)
+        assertTrue("extends reading lifetime on refresh", updated.end > first.end)
+    }
+
+    @Test fun eightDirectionCalloutPlacerAvoidsCollisionsForSixClusteredCalloutsWithoutSwallowing() {
+        val area = SkydiveLabelArea(24f, 80f, 1056f, 2200f)
+        val placed = ArrayList<PlacementBox>()
+        for (i in 0 until SkydiveCallouts.MAX_VISIBLE_CALLOUTS) {
+            val box = area.placeAvoiding(
+                x = 540f,
+                y = 1000f,
+                w = 220f,
+                h = 64f,
+                gap = 48f,
+                occupied = placed,
+                clearance = 12f,
+            )
+            // Every box stays strictly inside the safe area.
+            assertTrue("left in bounds", box.left >= area.left - 0.1f)
+            assertTrue("top in bounds", box.top >= area.top - 0.1f)
+            assertTrue("right in bounds", box.right <= area.right + 0.1f)
+            assertTrue("bottom in bounds", box.bottom <= area.bottom + 0.1f)
+            // Zero pairwise overlaps across all 6 simultaneously visible clustered callouts.
+            for (prev in placed) {
+                assertEquals("callout $i must not overlap existing callout", 0f, box.overlapArea(prev, clearance = 0f), 0.01f)
+            }
+            placed += box
+        }
+        assertEquals(6, placed.size)
+    }
+
+    @Test fun anchoredStreamingCalloutGrowsInPlaceAndFinalizesWithoutFlash() {
+        var now = 2_000L
+        val store = SkydiveAnnotationStore { now }
+        assertTrue(store.upsertStreamingCallout("cmd_stream", SkydivePoint(0.4, 0.5), "正在", textStyle = "title"))
+        val first = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        assertTrue(first.streaming)
+        assertEquals("title", first.textStyle)
+        assertEquals(2_000L, first.start)
+
+        now += 150L
+        assertTrue(store.upsertStreamingCallout("cmd_stream", SkydivePoint(0.4, 0.5), "正在定位按钮", textStyle = "title"))
+        val second = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        assertEquals(1, store.count())
+        assertEquals(2_000L, second.start)
+        assertEquals("正在定位按钮", second.text)
+
+        now += 200L
+        val res = store.applyCommand(
+            "cmd_stream",
+            SkydiveCommand.DrawLabel(
+                id = "lbl_final",
+                at = SkydivePoint(0.4, 0.5),
+                text = "正在定位按钮！",
+                style = SkydiveCommandStyle(color = "cyan", textStyle = "title"),
+            ),
+            480,
+            1056,
+        )
+        assertTrue(res is SkydiveAnnotationStore.ApplyResult.Ok)
+        assertEquals(1, store.count())
+        val finalized = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        assertFalse(finalized.streaming)
+        assertEquals("preserves streaming start on finalize", 2_000L, finalized.start)
+        assertEquals(CalloutTypography.TITLE, classifyCalloutTypography(finalized.textStyle))
+        assertEquals(CalloutTypography.MONO, classifyCalloutTypography("code"))
+        assertEquals(CalloutTypography.CAPTION, classifyCalloutTypography("footnote"))
+
+        // Cancelling an active streaming callout removes it cleanly.
+        assertTrue(store.upsertStreamingCallout("cmd_cancel", SkydivePoint(0.6, 0.6), "临时"))
+        assertEquals(2, store.count())
+        assertTrue(store.cancelStreamingCallout("cmd_cancel"))
+        assertEquals(1, store.count())
+    }
+
+    @Test fun tolerantInkToolsPlatterDurationAndDrawAngleWorkAndEraseCleanly() {
+        var now = 3_000L
+        val store = SkydiveAnnotationStore { now }
+
+        // Platter preserves size/fill and relaxes reading time up to 14s for structured cards.
+        val longCard = "步骤一：打开设置\n步骤二：进入电池与性能\n" + "详细说明内容".repeat(35)
+        store.applyCommand(
+            "p_card",
+            SkydiveCommand.DrawPlatter(
+                id = "card_1",
+                at = SkydivePoint(0.5, 0.4),
+                size = SkydiveSize(0.7, 0.25),
+                text = longCard,
+                style = SkydiveCommandStyle(fill = "#1E293B", color = "#38BDF8", textStyle = "mono"),
+            ),
+            480,
+            1056,
+        )
+        val platter = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Label
+        assertTrue(platter.isPlatter)
+        assertEquals(0xFF1E293B.toInt(), platter.fillColor)
+        assertEquals("mono", platter.textStyle)
+        assertEquals(SkydiveSize(0.7, 0.25), platter.preferredSize)
+        assertTrue(platter.end - platter.start in 10_000L..14_000L)
+
+        // Tolerant ink tools: highlighter -> pen2, dashed -> pen3, arrow -> arrowEnd, laser -> auto-TTL, unanchored text -> caption.
+        store.applyCommand("hi", SkydiveCommand.DrawInk(null, "highlighter", "stroke", "yellow", 6.0, listOf(SkydivePoint(0.1, 0.2), SkydivePoint(0.4, 0.2)), null), 480, 1056)
+        store.applyCommand("da", SkydiveCommand.DrawInk(null, "dashed", "stroke", "cyan", 4.0, listOf(SkydivePoint(0.1, 0.3), SkydivePoint(0.4, 0.3)), null), 480, 1056)
+        store.applyCommand("ar", SkydiveCommand.DrawInk(null, "arrow", "stroke", "green", 4.0, listOf(SkydivePoint(0.1, 0.4), SkydivePoint(0.4, 0.4)), null), 480, 1056)
+        store.applyCommand("la", SkydiveCommand.DrawInk(null, "laser", "stroke", "red", 4.0, listOf(SkydivePoint(0.1, 0.5), SkydivePoint(0.4, 0.5)), null), 480, 1056)
+        val unanchoredTextRes = store.applyCommand("ut", SkydiveCommand.DrawInk(null, "text", "stroke", "white", null, emptyList(), "无坐标也能成功"), 480, 1056)
+        assertTrue(unanchoredTextRes is SkydiveAnnotationStore.ApplyResult.Ok)
+        assertEquals("无坐标也能成功", store.snapshot().second?.text)
+
+        val polys = store.snapshot().first.filterIsInstance<SkydiveAnnotationStore.DrawableItem.Polyline>()
+        assertEquals(listOf("pen2", "pen3", "pen", "laser"), polys.map { it.tool })
+        assertTrue(polys[2].arrowEnd)
+        assertNotNull(polys[3].expiresAtMs)
+
+        // Laser stroke expires cleanly after LASER_TTL_MS.
+        assertTrue(store.expire(now + SkydiveAnnotationStore.LASER_TTL_MS + 10L))
+        assertFalse(store.snapshot().first.any { it is SkydiveAnnotationStore.DrawableItem.Polyline && it.tool == "laser" })
+
+        // DrawAngle parses & erases cleanly.
+        val angRes = store.applyCommand(
+            "ang_1",
+            SkydiveCommand.DrawAngle(
+                id = "a1",
+                vertex = SkydivePoint(200.0, 400.0),
+                from = SkydivePoint(300.0, 400.0),
+                to = SkydivePoint(200.0, 300.0),
+                radius = 40.0,
+                startDegrees = null,
+                endDegrees = null,
+                label = "90°",
+            ),
+            480,
+            1056,
+        )
+        assertTrue(angRes is SkydiveAnnotationStore.ApplyResult.Ok)
+        val angle = store.snapshot().first.filterIsInstance<SkydiveAnnotationStore.DrawableItem.Angle>().single()
+        assertEquals("90°", angle.label)
+        store.applyCommand("er", SkydiveCommand.DrawInk(null, "eraser", "stroke", null, 24.0, listOf(SkydivePoint(200.0, 400.0)), null), 480, 1056)
+        assertTrue(store.snapshot().first.none { it is SkydiveAnnotationStore.DrawableItem.Angle })
+    }
 }

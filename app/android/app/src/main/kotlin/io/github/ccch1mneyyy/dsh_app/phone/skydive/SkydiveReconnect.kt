@@ -806,6 +806,7 @@ internal fun isSkydiveDrawingCommand(cmd: SkydiveCommand): Boolean = when (cmd) 
     is SkydiveCommand.DrawRect,
     is SkydiveCommand.DrawCircle,
     is SkydiveCommand.DrawArc,
+    is SkydiveCommand.DrawAngle,
     is SkydiveCommand.DrawLine,
     is SkydiveCommand.DrawPolyline,
     is SkydiveCommand.DrawPlatter,

@@ -86,6 +86,13 @@ class SkydiveController(
             "StartParams(captureMode=$captureMode, speed=$speed, model=$model, reasoning=$reasoning, once=$once, maxDurationSec=$maxDurationSec, initialPackage=$initialPackage, allowSettings=$allowSettings, uiContext=$uiContext, voiceEnabled=$voiceEnabled, voicePlayback=$voicePlayback, drawingEnabled=$drawingEnabled, overlayEnabled=$overlayEnabled)"
     }
 
+    private data class AnchoredPreviewMeta(
+        val anchor: SkydivePoint,
+        val accentColor: Int,
+        val textStyle: String?,
+        val isPlatter: Boolean,
+    )
+
     private data class CompletionSummary(
         val completed: Boolean,
         val stopReason: String,
@@ -128,10 +135,13 @@ class SkydiveController(
         @Volatile var lastRttMs: Double? = null
         @Volatile var lastFractionLost: Double? = null
         val confirmGate = SkydiveConfirmGate()
+        val captionDeduper = SkydiveCaptionDeduper()
         val streamingPreviews = ConcurrentHashMap<String, String>()
+        val streamingAnchors = ConcurrentHashMap<String, AnchoredPreviewMeta>()
         @Volatile var sessionId: String? = null
         @Volatile var phase: String = PHASE_STARTING
         @Volatile var topPackage: String? = null
+        @Volatile var focusTitle: String? = null
         @Volatile var safetyPaused: Boolean = false
         @Volatile var safetyRule: String? = null
         @Volatile var safetyReason: String? = null
@@ -493,7 +503,7 @@ class SkydiveController(
 
             if (session.stopping.get()) throw SessionStartException("cancelled", "已停止")
             emitPhase(session, PHASE_CONNECTING)
-            if (params.drawingEnabled || session.foregroundFeedback) {
+            if (params.drawingEnabled || session.foregroundFeedback || (params.overlayEnabled && !params.once)) {
                 annotationOverlay.attach(session.streamW, session.streamH, session.foregroundFeedback)
             }
             if (params.overlayEnabled && !params.once) {
@@ -1189,7 +1199,16 @@ class SkydiveController(
                     val (self, gen) = currentIdentity() ?: return
                     asyncExecutor.execute {
                         if (session.transport.isCurrent(self, gen)) {
-                            requestKeyFrame(session)
+                            requestKeyFrame(session, force = true)
+                        }
+                    }
+                }
+
+                override fun onKeepaliveKeyFrameRequested() {
+                    val (self, gen) = currentIdentity() ?: return
+                    asyncExecutor.execute {
+                        if (session.transport.isCurrent(self, gen)) {
+                            requestKeyFrame(session, force = false)
                         }
                     }
                 }
@@ -1303,6 +1322,7 @@ class SkydiveController(
                 session.transport.detachActiveForReconnect()?.let { old -> runCatching { old.close() } }
                 session.readyTimeout?.cancel(false)
                 session.confirmGate.reset()
+                session.captionDeduper.clear()
                 session.streamingPreviews.clear()
 
                 val decision = session.transport.nextBackoffDecision(
@@ -1418,7 +1438,7 @@ class SkydiveController(
                 val title = event.title?.trim()
                 if (!title.isNullOrEmpty()) {
                     session.taskReport.record(title)
-                    emitLabel(text = title, streaming = false, source = "label_updated", labelId = event.labelId)
+                    emitLabel(text = title, streaming = false, source = "label_updated", labelId = event.labelId, showSubtitle = true)
                 }
             }
             SkydiveServerEvent.AudioClear -> {
@@ -1468,7 +1488,7 @@ class SkydiveController(
             }
             is SkydiveServerEvent.SafetyFinished -> {
                 if (event.outcome.equals("blocked", ignoreCase = true) && !event.explanation.isNullOrBlank()) {
-                    emitLabel(text = event.explanation, streaming = false, source = "safety")
+                    emitLabel(text = event.explanation, streaming = false, source = "safety", showSubtitle = true)
                 }
             }
             SkydiveServerEvent.InputAccepted,
@@ -1482,16 +1502,31 @@ class SkydiveController(
         for (p in previews) {
             if (p.op == "cancelled" || p.op == "cancel") {
                 session.streamingPreviews.remove(p.commandId)
+                session.streamingAnchors.remove(p.commandId)
                 session.confirmGate.cancelById(p.commandId)
-                hudOverlay.cancelSubtitle(p.commandId)
-                annotationOverlay.removePreviewLabel(p.commandId)
+                session.captionDeduper.forgetId(p.commandId)
+                annotationOverlay.cancelStreamingCallout(p.commandId)
+                annotationOverlay.cancelSubtitle(p.commandId)
                 annotationOverlay.endStroke(p.commandId)
                 continue
             }
-            if (p.op == "begin") showActivity(session, p.commandType)
             if (p.appendPoints.isNotEmpty()) {
                 if (session.params.drawingEnabled) annotationOverlay.previewStroke(p)
                 continue
+            }
+            if (p.anchorPoint != null) {
+                if (session.streamingAnchors.size > 64) session.streamingAnchors.clear()
+                val existing = session.streamingAnchors[p.commandId]
+                val isPlatter = p.commandType?.lowercase()?.endsWith("platter") == true || (existing?.isPlatter == true)
+                val accent = p.color?.let { SkydiveAnnotationStore.parseDrawingColor(it) }
+                    ?: existing?.accentColor
+                    ?: SkydiveAnnotationStore.DEFAULT_COLOR_ARGB
+                session.streamingAnchors[p.commandId] = AnchoredPreviewMeta(
+                    anchor = p.anchorPoint,
+                    accentColor = accent,
+                    textStyle = p.textStyle ?: existing?.textStyle,
+                    isPlatter = isPlatter,
+                )
             }
             if (p.preview == null && p.appendText == null) continue
 
@@ -1513,9 +1548,21 @@ class SkydiveController(
             }
             if (session.streamingPreviews.put(p.commandId, nextText) == nextText) continue
             val line = SkydiveDisplayText.visible(nextText) ?: continue
-            emitLabel(text = line, streaming = true, source = "preview", labelId = p.commandId)
-            if (session.params.drawingEnabled && !hudOverlay.isShowing) {
-                annotationOverlay.setPreviewLabel(p.commandId, line)
+            val anchored = session.streamingAnchors[p.commandId]
+            if (anchored != null && session.params.drawingEnabled) {
+                // Anchored streaming callouts grow directly beside their screen target (never bounce via bottom subtitle).
+                annotationOverlay.upsertStreamingCallout(
+                    commandId = p.commandId,
+                    at = anchored.anchor,
+                    text = line,
+                    accentColor = anchored.accentColor,
+                    textStyle = anchored.textStyle,
+                    isPlatter = anchored.isPlatter,
+                )
+                emitLabel(text = line, streaming = true, source = "preview", labelId = p.commandId, showSubtitle = false)
+            } else {
+                // Unanchored streaming captions go strictly to the bottom SkydiveSubtitleView + Flutter transcript.
+                emitLabel(text = line, streaming = true, source = "preview", labelId = p.commandId, showSubtitle = true)
             }
         }
     }
@@ -1575,7 +1622,13 @@ class SkydiveController(
             sampleEnvironment = { sampleEnvironment(session) },
             onConfirmRequest = { commandId, prompt -> emitConfirmRequest(commandId, prompt) },
             onConfirmResolved = { commandId, approved, failCode -> emitConfirmResolved(commandId, approved, failCode) },
-            onTaskTitle = { title -> emitLabel(text = title, streaming = false, source = "task") },
+            onTaskTitle = { title ->
+                session.focusTitle = title
+                if (session.params.overlayEnabled && !session.params.once) {
+                    hudOverlay.updateFocus(title)
+                }
+                emitLabel(text = title, streaming = false, source = "task", showSubtitle = true)
+            },
             onTaskFinished = session.taskReport::finish,
             onHover = { move ->
                 val hover = session.planner.hoverIfIdle(move)
@@ -1585,8 +1638,8 @@ class SkydiveController(
                 hover != null
             },
             onDrawingCommand = { commandId, cmd ->
-                showActivity(session, SkydiveEvents.commandTypeName(cmd))
                 session.streamingPreviews.remove(commandId)
+                session.streamingAnchors.remove(commandId)
                 annotationOverlay.endStroke(commandId, commit = cmd is SkydiveCommand.DrawPolyline || cmd is SkydiveCommand.DrawInk)
                 handleDrawingCommand(session, commandId, cmd)
             },
@@ -1642,7 +1695,6 @@ class SkydiveController(
                         needsEnvResample = true
                         continue
                     }
-                    showActivity(session, SkydiveEvents.commandTypeName(update.command))
                     val execResult = dispatchResolvedAction(session, act)
                     if (!isStillCurrent()) {
                         return@runSkydiveCommandBatch BatchActionOutcome(
@@ -1668,9 +1720,17 @@ class SkydiveController(
                         }
                         break
                     }
+                    val prevTopPkg = session.topPackage
                     execResult.topPackage?.let {
                         topPkg = it
                         session.topPackage = it
+                    }
+                    val pageNavigated = act is ResolvedAction.LaunchApp ||
+                        (act is ResolvedAction.SystemGesture && act.name.equals("home", ignoreCase = true)) ||
+                        (act is ResolvedAction.Key && act.keyCode == android.view.KeyEvent.KEYCODE_HOME) ||
+                        (!prevTopPkg.isNullOrBlank() && !topPkg.isNullOrBlank() && prevTopPkg != topPkg)
+                    if (pageNavigated) {
+                        clearDrawingsOnPageChange(session)
                     }
                     if (shouldResampleEnvironmentAfter(act)) {
                         needsEnvResample = true
@@ -1678,8 +1738,18 @@ class SkydiveController(
                 }
 
                 if (cmdError == null && planned.any { it !is ResolvedAction.NoOp && it !is ResolvedAction.Sleep }) {
-                    session.actionsExecuted.incrementAndGet()
+                    val steps = session.actionsExecuted.incrementAndGet()
                     session.lastActionSummary = summary
+                    if (session.params.overlayEnabled && !session.params.once) {
+                        hudOverlay.updateTelemetry(
+                            topPackage = topPkg,
+                            appLabel = resolveAppLabel(topPkg),
+                            actionsExecuted = steps,
+                            rttMs = session.lastRttMs,
+                            fps = session.transport.currentActive()?.first?.frameStats()?.recentFps ?: 0.0,
+                        )
+                    }
+                    asyncExecutor.execute { requestKeyFrame(session, force = true) }
                 }
                 BatchActionOutcome(
                     errorCode = cmdError,
@@ -1733,10 +1803,12 @@ class SkydiveController(
     }
 
     private fun handleDrawingCommand(session: ActiveSession, commandId: String, cmd: SkydiveCommand): String? {
-        val caption = when (cmd) {
-            is SkydiveCommand.DrawLabel -> cmd.text
-            is SkydiveCommand.DrawPlatter -> cmd.text
-            is SkydiveCommand.DrawInk -> cmd.text.takeIf { cmd.tool == "text1" }
+        val isTextInk = cmd is SkydiveCommand.DrawInk &&
+            cmd.tool.trim().lowercase() in setOf("text1", "text", "label")
+        val caption = when {
+            cmd is SkydiveCommand.DrawLabel -> cmd.text
+            cmd is SkydiveCommand.DrawPlatter -> cmd.text
+            isTextInk -> (cmd as SkydiveCommand.DrawInk).text
             else -> null
         }?.trim()
         if (cmd is SkydiveCommand.DrawPolyline && cmd.points.isEmpty()) return "malformed_drawing"
@@ -1749,11 +1821,27 @@ class SkydiveController(
                 is SkydiveCommand.DrawInk -> cmd.points.isNotEmpty()
                 else -> false
             }
-            val onCanvas = anchored && session.params.drawingEnabled
-            if (onCanvas) hudOverlay.cancelSubtitle(commandId)
-            emitLabel(text = caption, streaming = false, source = "draw_label", labelId = commandId, showOnHud = !onCanvas)
-            if (!anchored && hudOverlay.isShowing) {
-                annotationOverlay.removePreviewLabel(commandId)
+            val accentColor = when (cmd) {
+                is SkydiveCommand.DrawLabel -> (cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill)
+                is SkydiveCommand.DrawPlatter -> (cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill)
+                is SkydiveCommand.DrawInk -> cmd.color
+                else -> null
+            }?.let { SkydiveAnnotationStore.parseDrawingColor(it) }
+            // Single-target routing: positioned callouts live ONLY on SkydiveCallouts (never bottom subtitle
+            // or top island); unpositioned captions (including unpositioned ink text1/text) live ONLY in
+            // bottom SkydiveSubtitleView and succeed gracefully.
+            if (anchored && session.params.drawingEnabled) {
+                annotationOverlay.cancelSubtitle(commandId)
+                emitLabel(text = caption, streaming = false, source = "draw_label", labelId = commandId, showSubtitle = false)
+            } else {
+                emitLabel(
+                    text = caption,
+                    streaming = false,
+                    source = "draw_label",
+                    labelId = commandId,
+                    showSubtitle = true,
+                    accentColor = accentColor,
+                )
                 return null
             }
         }
@@ -1778,11 +1866,20 @@ class SkydiveController(
                 if (res.changed) {
                     hudOverlay.updateDrawingCount(res.count)
                     emitDrawingState(res.count)
+                    // Gently refresh a video keyframe (debounced 1500ms) so Skydive sees its rendered marks even on static screens.
+                    asyncExecutor.execute { requestKeyFrame(session, force = false) }
                 }
                 null
             }
             is SkydiveAnnotationStore.ApplyResult.Error -> res.code
         }
+    }
+
+    private fun clearDrawingsOnPageChange(session: ActiveSession) {
+        if (annotationOverlay.count() <= 0) return
+        annotationOverlay.clearDrawingsOnly()
+        hudOverlay.updateDrawingCount(0)
+        emitDrawingState(0)
     }
 
     private fun onClearAnnotationsHook(session: ActiveSession) {
@@ -1982,6 +2079,13 @@ class SkydiveController(
                 session.transport.checkHealthyReset(nowElapsed, session.reconnectBackoff)
 
                 val (locked, topPkg) = sampleEnvironment(session)
+                val prevTopPkg = session.topPackage
+                if (!topPkg.isNullOrBlank()) {
+                    session.topPackage = topPkg
+                    if (!prevTopPkg.isNullOrBlank() && prevTopPkg != topPkg) {
+                        clearDrawingsOnPageChange(session)
+                    }
+                }
                 val webrtc = session.transport.currentActive()?.first
                 val stats: FrameStats? = webrtc?.frameStats()
                 if (tick == 1L || tick % 2L == 0L) {
@@ -2032,6 +2136,16 @@ class SkydiveController(
                     if (verdict is SkydiveSafetyGuard.Verdict.Block && !allowOwnAppStartupGrace) {
                         handleSafetyBlock(session, verdict)
                     }
+                }
+
+                if (session.params.overlayEnabled && !session.params.once) {
+                    hudOverlay.updateTelemetry(
+                        topPackage = topPkg,
+                        appLabel = resolveAppLabel(topPkg),
+                        actionsExecuted = session.actionsExecuted.get(),
+                        rttMs = rttMs,
+                        fps = stats?.recentFps ?: 0.0,
+                    )
                 }
 
                 emitEvent(
@@ -2160,11 +2274,12 @@ class SkydiveController(
         return locked to topPkg
     }
 
-    private fun requestKeyFrame(session: ActiveSession) {
+    private fun requestKeyFrame(session: ActiveSession, force: Boolean = true) {
         if (session.stopping.get() || session.safetyPaused || active !== session) return
         val now = SystemClock.elapsedRealtime()
+        val minIntervalMs = if (force) 200L else 1_500L
         val previous = session.lastIdrRequestMs.get()
-        if (previous >= 0 && now - previous < 200) return
+        if (previous >= 0 && now - previous < minIntervalMs) return
         if (!session.lastIdrRequestMs.compareAndSet(previous, now)) return
         if (session.params.captureMode == MODE_BACKGROUND_VIRTUAL) {
             val borrow = session.borrowRef.get() ?: return
@@ -2222,6 +2337,7 @@ class SkydiveController(
         emitPhase(session, PHASE_STOPPING)
         cancelDisconnectGraceFuture(session)
         session.confirmGate.reset()
+        session.captionDeduper.clear()
         session.streamingPreviews.clear()
         val hadDrawings = annotationOverlay.count() > 0
         annotationOverlay.detach()
@@ -2397,16 +2513,21 @@ class SkydiveController(
         )
     }
 
-    private fun showActivity(session: ActiveSession, type: String?) {
-        if (session.params.once || !hudOverlay.isShowing) return
-        val label = when (type?.removePrefix("computer.")) {
-            "ink", "line", "polyline", "box", "rect", "circle", "arc", "fill" -> R.string.skydive_hud_drawing
-            "scroll", "fling" -> R.string.skydive_hud_scrolling
-            "launch_app", "open_app" -> R.string.skydive_hud_opening
-            "drag", "pinch" -> R.string.skydive_hud_gesture
-            else -> return
+    private val appLabelCache = ConcurrentHashMap<String, String>()
+
+    private fun resolveAppLabel(pkg: String?): String? {
+        val clean = pkg?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        appLabelCache[clean]?.let { return it }
+        val resolved = runCatching {
+            val pm = appContext.packageManager
+            val info = pm.getApplicationInfo(clean, 0)
+            pm.getApplicationLabel(info)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull() ?: HudFocusFormatter.friendlyAppName(clean)
+        if (resolved != null) {
+            if (appLabelCache.size > 64) appLabelCache.clear()
+            appLabelCache[clean] = resolved
         }
-        hudOverlay.showActivity(label)
+        return resolved
     }
 
     private fun emitLabel(
@@ -2414,12 +2535,14 @@ class SkydiveController(
         streaming: Boolean,
         source: String,
         labelId: String? = null,
-        showOnHud: Boolean = true,
+        showSubtitle: Boolean = true,
+        accentColor: Int? = null,
     ) {
         val line = SkydiveDisplayText.visible(text) ?: return
         val cur = active
-        if (showOnHud && cur != null && cur.params.overlayEnabled && !cur.params.once) {
-            hudOverlay.updateSubtitle(line, streaming, labelId)
+        if (showSubtitle && cur != null && !cur.params.once && (cur.params.drawingEnabled || cur.params.overlayEnabled)) {
+            cur.captionDeduper.record(line, labelId)
+            annotationOverlay.updateSubtitle(labelId, line, streaming, accentColor)
         }
         emitEvent(
             linkedMapOf(

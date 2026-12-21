@@ -1,6 +1,5 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
@@ -17,6 +16,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
@@ -31,14 +31,173 @@ import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.pet.SafeArea
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.CapsulePlacement
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.Glyph
-import io.github.ccch1mneyyy.dsh_app.phone.a11y.GlyphView
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.OverlayMotion
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.OverlayPalette
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.RoundKey
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.dp
 import io.github.ccch1mneyyy.dsh_app.theme.ThemeAccent
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * Pure-Kotlin high-signal focus and metric formatter for the Dynamic Island capsule.
+ * Deliberately strips low-value filler ("运行中"/"正在滑动"/"正在画图") and never duplicates
+ * bottom streaming subtitles.
+ */
+internal object HudFocusFormatter {
+    enum class Tone { NORMAL, ACCENT, AMBER, DANGER }
+
+    data class Strings(
+        val waitingConfirm: String,
+        val safetyPaused: String,
+        val reconnecting: String,
+        val connecting: String,
+        val voiceBadge: String,
+        val mutedBadge: String,
+        val stepsBadge: (Int) -> String,
+    )
+
+    data class State(
+        val phase: String,
+        val statusHint: String? = null,
+        val pendingConfirm: Boolean = false,
+        val voiceEnabled: Boolean = false,
+        val micMuted: Boolean = false,
+        val taskTitle: String? = null,
+        val topPackage: String? = null,
+        val appLabel: String? = null,
+        val actionsExecuted: Int = 0,
+        val rttMs: Double? = null,
+        val fps: Double = 0.0,
+    )
+
+    data class Formatted(
+        val primary: String,
+        val metric: String?,
+        val indicator: HudStatusIndicator.Mode,
+        val tone: Tone,
+    )
+
+    private val KNOWN_APPS = mapOf(
+        "com.android.settings" to "设置",
+        "com.tencent.mm" to "微信",
+        "com.eg.android.AlipayGphone" to "支付宝",
+        "com.android.chrome" to "Chrome",
+        "com.vivo.browser" to "浏览器",
+        "com.android.browser" to "浏览器",
+        "com.bbk.launcher2" to "桌面",
+        "com.android.launcher3" to "桌面",
+        "com.ss.android.ugc.aweme" to "抖音",
+        "com.taobao.taobao" to "淘宝",
+        "com.jingdong.app.mall" to "京东",
+        "com.xingin.xhs" to "小红书",
+        "tv.danmaku.bili" to "B站",
+        "com.autonavi.minimap" to "高德地图",
+        "com.sankuai.meituan" to "美团",
+        "com.tencent.mobileqq" to "QQ",
+        "com.android.contacts" to "联系人",
+        "com.android.mms" to "信息",
+        "com.android.camera" to "相机",
+        "com.android.camera2" to "相机",
+        "com.vivo.gallery" to "相册",
+        "com.android.gallery3d" to "相册",
+        "com.vivo.weather" to "天气",
+        "com.android.calendar" to "日历",
+        "com.android.deskclock" to "时钟",
+        "com.android.calculator2" to "计算器",
+    )
+
+    fun friendlyAppName(topPackage: String?, appLabel: String? = null): String? {
+        val cleanLabel = appLabel?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanLabel != null) return cleanLabel.take(12)
+        val pkg = topPackage?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        KNOWN_APPS[pkg]?.let { return it }
+        val tail = pkg.substringAfterLast('.').trim()
+        if (tail.isEmpty() || tail.equals("app", ignoreCase = true) || tail.equals("android", ignoreCase = true)) {
+            return pkg.substringBeforeLast('.').substringAfterLast('.').takeIf { it.isNotEmpty() }
+                ?.replaceFirstChar { it.titlecase(Locale.ROOT) }
+        }
+        return tail.replaceFirstChar { it.titlecase(Locale.ROOT) }.take(12)
+    }
+
+    fun format(state: State, strings: Strings): Formatted {
+        if (state.pendingConfirm) {
+            return Formatted(
+                primary = strings.waitingConfirm,
+                metric = null,
+                indicator = HudStatusIndicator.Mode.CONFIRM_RED,
+                tone = Tone.DANGER,
+            )
+        }
+        if (state.phase == SkydiveController.PHASE_PAUSED_SAFETY) {
+            return Formatted(
+                primary = strings.safetyPaused,
+                metric = null,
+                indicator = HudStatusIndicator.Mode.PAUSED_AMBER,
+                tone = Tone.AMBER,
+            )
+        }
+        if (state.phase == SkydiveController.PHASE_RECONNECTING) {
+            return Formatted(
+                primary = state.statusHint?.takeIf { it.isNotBlank() } ?: strings.reconnecting,
+                metric = null,
+                indicator = HudStatusIndicator.Mode.CONNECTING_AMBER,
+                tone = Tone.AMBER,
+            )
+        }
+        if (state.phase != SkydiveController.PHASE_STREAMING) {
+            return Formatted(
+                primary = strings.connecting,
+                metric = null,
+                indicator = HudStatusIndicator.Mode.CONNECTING_AMBER,
+                tone = Tone.AMBER,
+            )
+        }
+
+        val focus = state.taskTitle?.trim()?.takeIf { it.isNotEmpty() }?.take(12)
+            ?: friendlyAppName(state.topPackage, state.appLabel)
+            ?: "Skydive"
+
+        val parts = ArrayList<String>(2)
+        if (state.voiceEnabled && state.micMuted) {
+            parts += strings.mutedBadge
+        } else if (state.actionsExecuted > 0) {
+            parts += strings.stepsBadge(state.actionsExecuted)
+        }
+        val rtt = state.rttMs?.takeIf { it.isFinite() && it > 0.0 }?.roundToInt()
+        if (rtt != null && parts.size < 2) {
+            parts += "${rtt}ms"
+        } else if (parts.isEmpty() && state.fps >= 1.0) {
+            parts += "${state.fps.roundToInt()}fps"
+        }
+        if (parts.isEmpty() && state.voiceEnabled && !state.micMuted) {
+            parts += strings.voiceBadge
+        }
+
+        val indicator = when {
+            state.voiceEnabled && !state.micMuted -> HudStatusIndicator.Mode.VOICE_WAVE
+            state.voiceEnabled && state.micMuted -> HudStatusIndicator.Mode.PAUSED_AMBER
+            else -> HudStatusIndicator.Mode.STREAMING_DOT
+        }
+        val tone = if (state.voiceEnabled && state.micMuted) Tone.AMBER else Tone.NORMAL
+        return Formatted(
+            primary = focus,
+            metric = parts.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+            indicator = indicator,
+            tone = tone,
+        )
+    }
+
+    fun formatDetailLine(state: State, strings: Strings): String? {
+        val bits = ArrayList<String>(4)
+        friendlyAppName(state.topPackage, state.appLabel)?.let { bits += it }
+        if (state.actionsExecuted > 0) bits += strings.stepsBadge(state.actionsExecuted)
+        state.rttMs?.takeIf { it.isFinite() && it > 0.0 }?.let { bits += "${it.roundToInt()}ms" }
+        if (state.fps >= 1.0) bits += "${state.fps.roundToInt()} fps"
+        return bits.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+}
 
 class SkydiveHudOverlay(
     private val host: SkydiveOverlayHost,
@@ -58,11 +217,13 @@ class SkydiveHudOverlay(
     private var layoutParams: WindowManager.LayoutParams? = null
     @Volatile private var rootView: HudIsland? = null
     val isShowing: Boolean get() = rootView != null
-    private var glide: ValueAnimator? = null
     private var finishExit: Runnable? = null
     private lateinit var palette: OverlayPalette
-    private var subtitleView: TextView? = null
-    private var chevron: GlyphView? = null
+
+    private var indicatorView: HudStatusIndicator? = null
+    private var primaryView: TextView? = null
+    private var metricView: TextView? = null
+    private var detailView: TextView? = null
     private var transcript: HudTranscript? = null
     private var micBtn: HudKey? = null
     private var replyBtn: HudKey? = null
@@ -77,37 +238,42 @@ class SkydiveHudOverlay(
     private var voiceEnabled = false
     private var micMuted = false
     private var drawingCount = 0
-    private var activityLabel: Int? = null
-    private var activityScheduled = false
-    private val paintActivity = Runnable {
-        activityScheduled = false
-        if (canShowActivity()) renderCaption()
-    }
-    private val expireActivity = Runnable {
-        activityLabel = null
-        if (canShowActivity()) renderCaption()
-    }
-    private var subtitle: HudCaption? = null
-    private var fadingCaption = false
-    private var captionExpanded = false
-    private var captionScheduled = false
-    private val expireCaption = Runnable {
-        if (!captionExpanded) clearCaption(fade = true)
-    }
-    private val paintCaption = Runnable {
-        captionScheduled = false
-        val line = subtitle?.text
-        scheduleExpiry()
-        if (!fadingCaption && line != null && chevron?.visibility == View.VISIBLE) {
-            if (captionExpanded) transcript?.display(line, newMessage = false, caption = true) else subtitleView?.text = line
-        } else if (pendingConfirmId == null && !replyExpanded && phase == SkydiveController.PHASE_STREAMING) {
-            renderCaption()
-        }
-    }
+    private var taskTitle: String? = null
+    private var topPackage: String? = null
+    private var appLabel: String? = null
+    private var actionsExecuted = 0
+    private var lastRttMs: Double? = null
+    private var lastFps: Double = 0.0
+
     private var replyExpanded = false
     private var imeSeenVisibleForReply = false
     private var pendingConfirmId: String? = null
     private var pendingConfirmPrompt: String? = null
+
+    // 120Hz spring fling settle state for drag-to-snap.
+    private val dragSpringX = SpringValue(spec = SpringSpec.SNAPPY, positionEpsilon = 0.75f, velocityEpsilon = 8f)
+    private var dragBounds: HudBounds? = null
+    private var dragLastMs = 0L
+    private var dragStepping = false
+    private val stepDragSpring: Runnable = object : Runnable {
+        override fun run() {
+            dragStepping = false
+            val view = rootView ?: return
+            val params = layoutParams ?: return
+            val bounds = dragBounds ?: return
+            val now = System.nanoTime() / 1_000_000L
+            val dt = ((now - dragLastMs).coerceIn(1L, 50L)) / 1000f
+            dragLastMs = now
+            val moving = dragSpringX.step(dt)
+            moveOnMain(bounds, params.width, dragSpringX.value.roundToInt(), params.y)
+            if (moving && view.isAttachedToWindow) {
+                dragStepping = true
+                view.postOnAnimation(this)
+            } else {
+                dragBounds = null
+            }
+        }
+    }
 
     fun show(initialPhase: String, voice: Boolean, initialMicMuted: Boolean) {
         main.post {
@@ -116,11 +282,12 @@ class SkydiveHudOverlay(
             voiceEnabled = voice
             micMuted = initialMicMuted
             drawingCount = 0
-            main.removeCallbacks(expireActivity)
-            activityLabel = null
-            main.removeCallbacks(expireCaption)
-            subtitle = null
-            captionExpanded = false
+            taskTitle = null
+            topPackage = null
+            appLabel = null
+            actionsExecuted = 0
+            lastRttMs = null
+            lastFps = 0.0
             replyExpanded = false
             pendingConfirmId = null
             pendingConfirmPrompt = null
@@ -145,65 +312,36 @@ class SkydiveHudOverlay(
         }
     }
 
-    private fun canShowActivity() = pendingConfirmId == null && subtitle == null &&
-        phase == SkydiveController.PHASE_STREAMING && !replyExpanded
-
-    fun showActivity(labelRes: Int) {
+    fun updateFocus(title: String?) {
+        val clean = title?.trim()?.takeIf { it.isNotEmpty() }
         main.post {
-            val root = rootView ?: return@post
-            main.removeCallbacks(expireActivity)
-            main.postDelayed(expireActivity, 1_600L)
-            if (activityLabel == labelRes) return@post
-            activityLabel = labelRes
-            if (!activityScheduled && canShowActivity()) {
-                activityScheduled = true
-                root.postOnAnimation(paintActivity)
-            }
+            if (taskTitle == clean) return@post
+            taskTitle = clean
+            renderFocusOnly()
         }
     }
 
-    fun updateSubtitle(text: String, streaming: Boolean = false, labelId: String? = null) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
-        val next = HudCaption(trimmed, streaming, labelId)
+    fun updateTelemetry(
+        topPackage: String?,
+        appLabel: String?,
+        actionsExecuted: Int,
+        rttMs: Double?,
+        fps: Double,
+    ) {
         main.post {
-            val root = rootView ?: return@post
-            if (next == subtitle) return@post
-            subtitle = next
-            // The server may emit many deltas in one display frame.
-            if (!captionScheduled) {
-                main.removeCallbacks(expireCaption)
-                captionScheduled = true
-                root.postOnAnimation(paintCaption)
-            }
+            val changed = this.topPackage != topPackage ||
+                this.appLabel != appLabel ||
+                this.actionsExecuted != actionsExecuted ||
+                this.lastRttMs?.roundToInt() != rttMs?.roundToInt() ||
+                this.lastFps.roundToInt() != fps.roundToInt()
+            if (!changed) return@post
+            this.topPackage = topPackage
+            this.appLabel = appLabel
+            this.actionsExecuted = actionsExecuted
+            this.lastRttMs = rttMs
+            this.lastFps = fps
+            renderFocusOnly()
         }
-    }
-
-    fun cancelSubtitle(labelId: String) {
-        main.post { if (subtitle?.labelId == labelId) clearCaption() }
-    }
-
-    private fun scheduleExpiry() {
-        main.removeCallbacks(expireCaption)
-        subtitle?.timeoutMs(captionExpanded)?.let { main.postDelayed(expireCaption, it) }
-    }
-
-    private fun clearCaption(fade: Boolean = false) {
-        main.removeCallbacks(expireCaption)
-        subtitle = null
-        val wasExpanded = captionExpanded
-        captionExpanded = false
-        if (pendingConfirmId != null || replyExpanded) return
-        val label = subtitleView ?: return
-        if (fade && label.isShown && chevron?.visibility == View.VISIBLE && OverlayMotion.on()) {
-            fadingCaption = true
-            label.animate().cancel()
-            label.animate().alpha(0f).setDuration(100L).setInterpolator(OverlayMotion.emphasized)
-                .withEndAction { if (subtitleView === label) renderCaption() }.start()
-            return
-        }
-        renderCaption()
-        if (wasExpanded) clampPositionOnMain()
     }
 
     fun updateDrawingCount(count: Int) {
@@ -211,6 +349,7 @@ class SkydiveHudOverlay(
             if (drawingCount == count) return@post
             drawingCount = count
             renderClearButton()
+            clampPositionOnMain()
         }
     }
 
@@ -220,8 +359,6 @@ class SkydiveHudOverlay(
             pendingConfirmId = commandId
             pendingConfirmPrompt = prompt
             attachOnMain()
-            captionExpanded = false
-            scheduleExpiry()
             if (replyExpanded) collapseQuickReplyOnMain() else renderOnMain()
         }
     }
@@ -249,7 +386,7 @@ class SkydiveHudOverlay(
             val root = buildRootView(ctx)
             val bounds = visibleScreenBounds(ctx, target.windowManager)
             val params = WindowManager.LayoutParams(
-                bounds.widthFor(ctx, voiceEnabled),
+                bounds.widthFor(ctx, voiceEnabled, expanded = false, hasClear = drawingCount > 0),
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 target.windowType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -259,7 +396,7 @@ class SkydiveHudOverlay(
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = bounds.top + ctx.dp(10)
+                y = bounds.top + ctx.dp(8)
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -284,29 +421,19 @@ class SkydiveHudOverlay(
 
     private fun detachOnMain() {
         hideKeyboardOnMain()
-        glide?.cancel()
-        glide = null
-        main.removeCallbacks(expireActivity)
-        activityLabel = null
-        subtitleView?.animate()?.cancel()
-        fadingCaption = false
-        main.removeCallbacks(expireCaption)
+        cancelDragSpring()
         val view = rootView
-        view?.removeCallbacks(paintActivity)
-        activityScheduled = false
-        view?.removeCallbacks(paintCaption)
-        captionScheduled = false
         replyExpanded = false
-        captionExpanded = false
         pendingConfirmId = null
         pendingConfirmPrompt = null
-        subtitle = null
         rootView = null
         if (view != null) dismiss(view)
         wm = null
         layoutParams = null
-        subtitleView = null
-        chevron = null
+        indicatorView = null
+        primaryView = null
+        metricView = null
+        detailView = null
         transcript = null
         micBtn = null
         replyBtn = null
@@ -331,7 +458,7 @@ class SkydiveHudOverlay(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         if (runCatching { manager.updateViewLayout(view, params) }.isFailure) return remove.run()
         finishExit = remove
-        view.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(180L)
+        view.animate().alpha(0f).scaleX(0.95f).scaleY(0.95f).setDuration(160L)
             .setInterpolator(OverlayMotion.emphasized).withEndAction(remove).start()
     }
 
@@ -346,58 +473,90 @@ class SkydiveHudOverlay(
         )
 
         val bar = HudHeader(ctx)
-        val title = row(ctx).apply {
-            minimumHeight = ctx.dp(48)
+        val focusGroup = row(ctx).apply {
+            minimumHeight = ctx.dp(36)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPaddingRelative(ctx.dp(12), 0, ctx.dp(2), 0)
+            setPaddingRelative(ctx.dp(8), 0, ctx.dp(4), 0)
             setOnClickListener {
-                if (subtitle != null && chevron?.visibility == View.VISIBLE) {
-                    captionExpanded = !captionExpanded
-                    scheduleExpiry()
-                    renderOnMain()
+                if (pendingConfirmId == null) {
+                    setReplyExpandedOnMain(!replyExpanded)
                 }
             }
         }
-        installDragGesture(title)
-        subtitleView = TextView(ctx).apply {
+        installDragGesture(focusGroup)
+
+        indicatorView = HudStatusIndicator(ctx, c).also(focusGroup::addView)
+        primaryView = TextView(ctx).apply {
             setTextColor(c.ink)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             includeFontPadding = false
-            maxLines = 2
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            title.addView(this)
+            focusGroup.addView(this)
         }
-        chevron = GlyphView(ctx, Glyph.CHEVRON, 17f).apply {
-            color = c.muted
-            title.addView(this, ctx.dp(18), ctx.dp(48))
+        metricView = TextView(ctx).apply {
+            setTextColor(c.muted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = ctx.dp(6)
+            }
+            visibility = View.GONE
+            focusGroup.addView(this)
         }
-        bar.addView(title)
+        bar.addView(focusGroup)
+
         val actions = row(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, ctx.dp(48))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, ctx.dp(36))
         }
         micBtn = HudKey(ctx, HudKey.Kind.MIC, c, callbacks::onToggleMicMute).also(actions::addView)
         replyBtn = HudKey(ctx, HudKey.Kind.REPLY, c) { setReplyExpandedOnMain(!replyExpanded) }
             .also(actions::addView)
-        clearBtn = HudKey(ctx, HudKey.Kind.CLEAR, c, callbacks::onClearAnnotations).also(actions::addView)
+        clearBtn = HudKey(ctx, HudKey.Kind.CLEAR, c, callbacks::onClearAnnotations).apply {
+            visibility = View.GONE
+        }.also(actions::addView)
         actions.addView(circleButton(ctx, Glyph.STOP, c.dangerSoft, c.danger, R.string.overlay_stop, callbacks::onStop))
         bar.addView(actions)
         container.addView(bar)
 
-        transcript = HudTranscript(ctx, c).also(container::addView)
-        val inputRow = row(ctx)
+        detailView = TextView(ctx).apply {
+            setTextColor(c.faint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(ctx.dp(12), ctx.dp(2), ctx.dp(12), ctx.dp(4))
+            visibility = View.GONE
+            container.addView(this)
+        }
+
+        transcript = HudTranscript(ctx, c).apply { visibility = View.GONE }.also(container::addView)
+
+        val inputRow = row(ctx).apply {
+            setPadding(ctx.dp(4), ctx.dp(2), ctx.dp(4), ctx.dp(4))
+            visibility = View.GONE
+        }
         replyInput = BackInterceptEditText(ctx, ::collapseQuickReplyOnMain).apply {
             hint = AppStrings.get(ctx, R.string.skydive_hud_draft)
             setHintTextColor(c.faint)
             setTextColor(c.ink)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-            background = pillDrawable(ctx, c.field, 20, c.hairline)
-            setPadding(ctx.dp(12), ctx.dp(8), ctx.dp(12), ctx.dp(8))
-            minimumHeight = ctx.dp(42)
+            background = pillDrawable(ctx, c.field, 18, c.hairline)
+            setPadding(ctx.dp(12), ctx.dp(7), ctx.dp(12), ctx.dp(7))
+            minimumHeight = ctx.dp(38)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = ctx.dp(4)
+                marginEnd = ctx.dp(4)
             }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
@@ -415,7 +574,8 @@ class SkydiveHudOverlay(
         container.addView(inputRow)
 
         confirmRow = row(ctx).apply {
-            setPadding(ctx.dp(4), 0, ctx.dp(4), ctx.dp(6))
+            setPadding(ctx.dp(6), 0, ctx.dp(6), ctx.dp(6))
+            visibility = View.GONE
             addView(confirmButton(ctx, R.string.skydive_hud_deny, c.dangerSoft, c.onDangerSoft, false))
             addView(confirmButton(ctx, R.string.skydive_hud_allow, c.accent, c.onAccent, true))
             container.addView(this)
@@ -432,6 +592,30 @@ class SkydiveHudOverlay(
         )
     }
 
+    private fun hudStrings(ctx: Context) = HudFocusFormatter.Strings(
+        waitingConfirm = AppStrings.get(ctx, R.string.skydive_hud_waiting),
+        safetyPaused = AppStrings.get(ctx, R.string.skydive_hud_paused),
+        reconnecting = AppStrings.get(ctx, R.string.skydive_hud_reconnecting),
+        connecting = AppStrings.get(ctx, R.string.skydive_hud_connecting),
+        voiceBadge = AppStrings.get(ctx, R.string.skydive_hud_voice_badge),
+        mutedBadge = AppStrings.get(ctx, R.string.skydive_hud_muted_badge),
+        stepsBadge = { count -> AppStrings.get(ctx, R.string.skydive_hud_steps_badge, count) },
+    )
+
+    private fun currentFocusState() = HudFocusFormatter.State(
+        phase = phase,
+        statusHint = statusHint,
+        pendingConfirm = pendingConfirmId != null,
+        voiceEnabled = voiceEnabled,
+        micMuted = micMuted,
+        taskTitle = taskTitle,
+        topPackage = topPackage,
+        appLabel = appLabel,
+        actionsExecuted = actionsExecuted,
+        rttMs = lastRttMs,
+        fps = lastFps,
+    )
+
     private fun renderOnMain() {
         val ctx = rootView?.context ?: return
         val hasConfirm = pendingConfirmId != null
@@ -447,79 +631,66 @@ class SkydiveHudOverlay(
             contentDescription = AppStrings.get(ctx, if (replyExpanded) R.string.overlay_collapse else R.string.skydive_hud_reply)
         }
         renderClearButton()
-        replyRow?.showHudPanel(replyExpanded)
-        confirmRow?.visibility = if (hasConfirm) View.VISIBLE else View.GONE
-        renderCaption()
+        replyRow?.showHudPanel(replyExpanded && !hasConfirm)
+        confirmRow?.showHudPanel(hasConfirm)
+        renderFocusOnly()
+        transcript?.apply {
+            if (hasConfirm) {
+                val prompt = pendingConfirmPrompt?.ifBlank { null } ?: AppStrings.get(ctx, R.string.skydive_hud_confirm)
+                display(prompt, accent = false)
+                showHudPanel(true)
+            } else {
+                showHudPanel(false)
+            }
+        }
         clampPositionOnMain()
+    }
+
+    private fun renderFocusOnly() {
+        val label = primaryView ?: return
+        val ctx = label.context
+        val strings = hudStrings(ctx)
+        val state = currentFocusState()
+        val formatted = HudFocusFormatter.format(state, strings)
+
+        indicatorView?.mode = formatted.indicator
+        val ink = when (formatted.tone) {
+            HudFocusFormatter.Tone.DANGER -> palette.danger
+            HudFocusFormatter.Tone.AMBER -> AMBER_COLOR
+            HudFocusFormatter.Tone.ACCENT -> palette.accent
+            HudFocusFormatter.Tone.NORMAL -> palette.ink
+        }
+        label.swapHeadline(formatted.primary, ink)
+
+        metricView?.apply {
+            val m = formatted.metric
+            if (m != null && !replyExpanded) {
+                if (text != m) text = m
+                visibility = View.VISIBLE
+            } else {
+                visibility = View.GONE
+            }
+        }
+        detailView?.apply {
+            val detail = if (replyExpanded && pendingConfirmId == null) {
+                HudFocusFormatter.formatDetailLine(state, strings)
+            } else {
+                null
+            }
+            if (detail != null) {
+                if (text != detail) text = detail
+                showHudPanel(true)
+            } else {
+                showHudPanel(false)
+            }
+        }
     }
 
     private fun renderClearButton() {
         clearBtn?.apply {
-            visibility = if (drawingCount > 0) View.VISIBLE else View.GONE
+            popVisible(drawingCount > 0)
             count = drawingCount
             contentDescription = AppStrings.get(context, R.string.skydive_hud_clear, drawingCount)
-        }
-    }
-
-    private fun renderCaption() {
-        val label = subtitleView ?: return
-        val ctx = label.context
-        val confirm = pendingConfirmId != null
-        val caption = subtitle?.text?.takeIf {
-            !confirm && phase == SkydiveController.PHASE_STREAMING && !replyExpanded
-        }
-        val expanded = caption != null && captionExpanded
-        val activity = activityLabel?.takeIf { canShowActivity() }
-        val headline = when {
-            confirm -> AppStrings.get(ctx, R.string.skydive_hud_waiting)
-            phase == SkydiveController.PHASE_PAUSED_SAFETY -> AppStrings.get(ctx, R.string.skydive_hud_paused)
-            phase == SkydiveController.PHASE_RECONNECTING -> statusHint
-                ?: AppStrings.get(ctx, R.string.skydive_hud_reconnecting)
-            phase != SkydiveController.PHASE_STREAMING -> AppStrings.get(ctx, R.string.skydive_hud_connecting)
-            caption != null && !expanded -> caption
-            activity != null -> AppStrings.get(ctx, activity)
-            voiceEnabled && micMuted -> AppStrings.get(ctx, R.string.skydive_hud_muted)
-            voiceEnabled -> AppStrings.get(ctx, R.string.skydive_hud_voice)
-            else -> AppStrings.get(ctx, R.string.skydive_hud_running)
-        }
-        val compactCaption = caption != null && !expanded
-        if ((label.maxLines == 1) != compactCaption) {
-            label.isSingleLine = compactCaption
-            if (!compactCaption) label.maxLines = 2
-        }
-        label.ellipsize = if (compactCaption) TextUtils.TruncateAt.START else TextUtils.TruncateAt.END
-        val ink = when {
-            confirm -> palette.danger
-            compactCaption || activity != null -> palette.accent
-            phase != SkydiveController.PHASE_STREAMING || (voiceEnabled && micMuted) -> AMBER_COLOR
-            else -> palette.ink
-        }
-        label.swapHeadline(headline, ink, fadingCaption)
-        fadingCaption = false
-        chevron?.apply {
-            color = palette.accent
-            visibility = if (caption == null) View.GONE else View.VISIBLE
-            if (isSelected != expanded) {
-                isSelected = expanded
-                val angle = if (expanded) 180f else 0f
-                animate().cancel()
-                if (isShown && OverlayMotion.on()) {
-                    animate().rotation(angle).setDuration(OverlayMotion.QUICK_MS)
-                        .setInterpolator(OverlayMotion.emphasized).start()
-                } else {
-                    rotation = angle
-                }
-            }
-            contentDescription = AppStrings.get(ctx, if (expanded) R.string.overlay_collapse else R.string.overlay_expand)
-        }
-        transcript?.apply {
-            val body = when {
-                confirm -> pendingConfirmPrompt?.ifBlank { null } ?: AppStrings.get(ctx, R.string.skydive_hud_confirm)
-                expanded -> caption
-                else -> null
-            }
-            if (body != null) display(body, visibility != View.VISIBLE, caption = !confirm)
-            showHudPanel(body != null)
         }
     }
 
@@ -579,15 +750,15 @@ class SkydiveHudOverlay(
         val manager = wm ?: return
         val ctx = view.context
         val bounds = visibleScreenBounds(ctx, manager)
-        val expanded = replyExpanded || pendingConfirmId != null || transcript?.visibility == View.VISIBLE
-        val width = bounds.widthFor(ctx, voiceEnabled, expanded)
+        val expanded = replyExpanded || pendingConfirmId != null
+        val width = bounds.widthFor(ctx, voiceEnabled, expanded, hasClear = drawingCount > 0)
         val extraHeight = if (pendingConfirmId != null) {
-            (confirmRow?.height ?: 0).coerceAtLeast(ctx.dp(54))
+            (confirmRow?.height ?: 0).coerceAtLeast(ctx.dp(48))
         } else {
             0
         }
-        val header = view.getChildAt(0).height.coerceAtLeast(ctx.dp(48))
-        transcript?.availableHeight = (bounds.bottom - bounds.top - extraHeight - header - ctx.dp(10)).coerceAtLeast(ctx.dp(40))
+        val header = view.getChildAt(0).height.coerceAtLeast(ctx.dp(40))
+        transcript?.availableHeight = (bounds.bottom - bounds.top - extraHeight - header - ctx.dp(12)).coerceAtLeast(ctx.dp(40))
         moveOnMain(bounds, width, params.x, params.y)
     }
 
@@ -604,11 +775,17 @@ class SkydiveHudOverlay(
         runCatching { manager.updateViewLayout(view, params) }
     }
 
-    private fun HudBounds.widthFor(ctx: Context, voice: Boolean, expanded: Boolean = false): Int {
+    private fun HudBounds.widthFor(
+        ctx: Context,
+        voice: Boolean,
+        expanded: Boolean = false,
+        hasClear: Boolean = false,
+    ): Int {
         val ideal = when {
-            expanded -> 356
-            voice -> 332
-            else -> 284
+            expanded -> 336
+            voice && hasClear -> 312
+            voice || hasClear -> 286
+            else -> 252
         }
         return minOf(width, ctx.dp(ideal))
     }
@@ -651,7 +828,6 @@ class SkydiveHudOverlay(
         send.alpha = 0.5f
         callbacks.onSendText(text) { ok ->
             main.post {
-                // A slow reply must not clear a newer draft or the next session's editor.
                 if (replyInput !== edit) return@post
                 send.isEnabled = true
                 send.alpha = 1f
@@ -685,58 +861,95 @@ class SkydiveHudOverlay(
         runCatching { imm?.hideSoftInputFromWindow(edit.windowToken, 0) }
     }
 
-    private fun installDragGesture(title: View) {
-        val slop = ViewConfiguration.get(title.context).scaledTouchSlop
+    private fun cancelDragSpring() {
+        rootView?.removeCallbacks(stepDragSpring)
+        dragStepping = false
+        dragBounds = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun installDragGesture(handle: View) {
+        val slop = ViewConfiguration.get(handle.context).scaledTouchSlop
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
         var bounds: HudBounds? = null
+        var tracker: VelocityTracker? = null
 
-        title.setOnTouchListener { v, ev ->
+        fun recycleTracker() {
+            tracker?.recycle()
+            tracker = null
+        }
+
+        handle.setOnTouchListener { v, ev ->
             val params = layoutParams ?: return@setOnTouchListener false
             val manager = wm ?: return@setOnTouchListener false
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    glide?.cancel()
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    startX = params.x
-                    startY = params.y
-                    dragging = false
-                    bounds = visibleScreenBounds(v.context, manager)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.rawX - downRawX
-                    val dy = ev.rawY - downRawY
-                    if (abs(dx) > slop || abs(dy) > slop) dragging = true
-                    if (dragging) bounds?.let {
-                        moveOnMain(it, params.width, startX + dx.roundToInt(), startY + dy.roundToInt())
+            // Track raw screen coordinates so VelocityTracker measures true screen-space speed.
+            val rawEvent = MotionEvent.obtain(ev)
+            rawEvent.setLocation(ev.rawX, ev.rawY)
+            try {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        cancelDragSpring()
+                        recycleTracker()
+                        tracker = VelocityTracker.obtain().apply { addMovement(rawEvent) }
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        startX = params.x
+                        startY = params.y
+                        dragging = false
+                        bounds = visibleScreenBounds(v.context, manager)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        tracker?.addMovement(rawEvent)
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        if (abs(dx) > slop || abs(dy) > slop) dragging = true
+                        if (dragging) {
+                            bounds?.let {
+                                moveOnMain(it, params.width, startX + dx.roundToInt(), startY + dy.roundToInt())
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        tracker?.addMovement(rawEvent)
+                        tracker?.computeCurrentVelocity(1000, 3_500f)
+                        val vx = tracker?.xVelocity ?: 0f
+                        recycleTracker()
+                        bounds?.let { area ->
+                            if (dragging) settleDrag(area, params, vx) else v.performClick()
+                        }
+                        bounds = null
+                    }
+                    MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                        recycleTracker()
+                        bounds = null
                     }
                 }
-                MotionEvent.ACTION_UP -> {
-                    bounds?.let { area ->
-                        if (dragging) settleDrag(area, params) else v.performClick()
-                    }
-                    bounds = null
-                }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> bounds = null
+            } finally {
+                rawEvent.recycle()
             }
             true
         }
     }
 
-    private fun settleDrag(bounds: HudBounds, params: WindowManager.LayoutParams) {
-        val target = bounds.settleX(params.x, params.width)
-        if (target == params.x) return
-        if (!OverlayMotion.on()) return moveOnMain(bounds, params.width, target, params.y)
-        glide = ValueAnimator.ofInt(params.x, target).apply {
-            duration = OverlayMotion.RESIZE_MS
-            interpolator = OverlayMotion.glide
-            addUpdateListener { moveOnMain(bounds, params.width, it.animatedValue as Int, params.y) }
-            start()
+    private fun settleDrag(bounds: HudBounds, params: WindowManager.LayoutParams, velocityPxPerSec: Float) {
+        val target = bounds.settleX(params.x, params.width, velocityPxPerSec)
+        if (target == params.x && abs(velocityPxPerSec) < 120f) return
+        if (!OverlayMotion.on()) {
+            moveOnMain(bounds, params.width, target, params.y)
+            return
         }
+        val view = rootView ?: return
+        cancelDragSpring()
+        dragBounds = bounds
+        dragSpringX.snapTo(params.x.toFloat())
+        dragSpringX.setTarget(target.toFloat(), initialVelocity = velocityPxPerSec.coerceIn(-2_800f, 2_800f))
+        dragLastMs = System.nanoTime() / 1_000_000L
+        dragStepping = true
+        view.postOnAnimation(stepDragSpring)
     }
 
     private class HudContainerLayout(
@@ -782,8 +995,8 @@ class SkydiveHudOverlay(
 
     private fun circleButton(
         ctx: Context, icon: Glyph, bg: Int, fg: Int, label: Int, onClick: () -> Unit,
-    ) = RoundKey(ctx, discDp = 36, glyphDp = 26).apply {
-        layoutParams = LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48))
+    ) = RoundKey(ctx, discDp = 28, glyphDp = 20).apply {
+        layoutParams = LinearLayout.LayoutParams(ctx.dp(36), ctx.dp(36))
         disc = bg
         ink = fg
         setGlyph(icon, animated = false)
@@ -796,11 +1009,11 @@ class SkydiveHudOverlay(
         TextView(ctx).apply {
             text = AppStrings.get(ctx, label)
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            minimumHeight = ctx.dp(48)
-            background = RippleDrawable(ColorStateList.valueOf(palette.ripple), pillDrawable(ctx, bg, 20), null)
+            minimumHeight = ctx.dp(40)
+            background = RippleDrawable(ColorStateList.valueOf(palette.ripple), pillDrawable(ctx, bg, 18), null)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 if (!approved) marginEnd = ctx.dp(8)
             }
@@ -825,22 +1038,13 @@ class SkydiveHudOverlay(
     }
 }
 
-/** A final may repeat the last preview verbatim. Its lifetime still changes. */
-internal data class HudCaption(val text: String, val streaming: Boolean, val labelId: String?) {
-    fun timeoutMs(expanded: Boolean): Long? = when {
-        expanded -> null
-        streaming -> 12_000L
-        else -> (text.length * 125L).coerceIn(4_000L, 9_000L)
-    }
-}
-
 /** TOP + CENTER_HORIZONTAL uses a centre-relative x and an absolute y. */
 internal data class HudBounds(val width: Int, val centerOffset: Int, val top: Int, val bottom: Int) {
-    fun settleX(x: Int, viewWidth: Int): Int {
+    fun settleX(x: Int, viewWidth: Int, velocityPxPerSec: Float = 0f): Int {
         // CapsulePlacement uses left offsets in the safe area. Our window is centre-relative.
         val area = SafeArea(width, bottom, 0, top, 0, 0)
         val middle = (width - viewWidth) / 2
-        val anchor = CapsulePlacement.anchorFor(x - centerOffset + middle, viewWidth, area, 0, 0f)
+        val anchor = CapsulePlacement.anchorFor(x - centerOffset + middle, viewWidth, area, 0, velocityPxPerSec)
         return clampX(CapsulePlacement.capsuleLeft(anchor, area, viewWidth, 0) - middle + centerOffset, viewWidth)
     }
 

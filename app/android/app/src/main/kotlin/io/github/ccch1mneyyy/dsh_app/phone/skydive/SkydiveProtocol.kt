@@ -337,6 +337,18 @@ sealed class SkydiveCommand {
         val style: SkydiveCommandStyle = SkydiveCommandStyle(),
     ) : SkydiveCommand()
 
+    data class DrawAngle(
+        val id: String?,
+        val vertex: SkydivePoint,
+        val from: SkydivePoint?,
+        val to: SkydivePoint?,
+        val radius: Double?,
+        val startDegrees: Double?,
+        val endDegrees: Double?,
+        val label: String?,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
     data class DrawLine(
         val id: String?,
         val from: SkydivePoint,
@@ -405,6 +417,9 @@ data class SkydivePreviewUpdate(
     val appendText: String? = null,
     val appendPoints: List<SkydivePoint> = emptyList(),
     val field: String? = null,
+    val anchorPoint: SkydivePoint? = null,
+    val color: String? = null,
+    val textStyle: String? = null,
 )
 
 sealed class SkydiveServerEvent {
@@ -564,6 +579,7 @@ object SkydiveEvents {
         is SkydiveCommand.DrawRect -> "${cmd.kind}(${formatPoint(cmd.origin)})"
         is SkydiveCommand.DrawCircle -> "circle(${formatPoint(cmd.center)}, r=${formatNum(cmd.radius)})"
         is SkydiveCommand.DrawArc -> "arc(${formatPoint(cmd.center)}, r=${formatNum(cmd.radius)})"
+        is SkydiveCommand.DrawAngle -> "angle(${formatPoint(cmd.vertex)})"
         is SkydiveCommand.DrawLine -> "line(${formatPoint(cmd.from)}->${formatPoint(cmd.to)})"
         is SkydiveCommand.DrawPolyline -> "polyline(pts=${cmd.points.size})"
         is SkydiveCommand.DrawPlatter -> "platter(${cmd.text?.take(20) ?: formatPoint(cmd.at)})"
@@ -599,6 +615,7 @@ object SkydiveEvents {
         is SkydiveCommand.DrawRect -> "computer.${cmd.kind}"
         is SkydiveCommand.DrawCircle -> "computer.circle"
         is SkydiveCommand.DrawArc -> "computer.arc"
+        is SkydiveCommand.DrawAngle -> "computer.angle"
         is SkydiveCommand.DrawLine -> "computer.line"
         is SkydiveCommand.DrawPolyline -> "computer.polyline"
         is SkydiveCommand.DrawPlatter -> "computer.platter"
@@ -644,9 +661,30 @@ object SkydiveEvents {
                     SkydiveDisplayText.caption(SkydiveDisplayText.decode(rawAppend), commandType, field)
                 } else null
                 val ink = (payload?.get("ink") as? Map<*, *>) ?: payload
+                val inkTool = (ink?.get("tool") as? String)?.trim()?.lowercase(Locale.ROOT)
+                val isTextInk = inkTool == "text1" || inkTool == "text" || inkTool == "label"
                 val points = rawAppend as? List<*> ?: if (op == "begin") ink?.get("points") as? List<*> else null
-                val appendPoints = if (ink?.get("tool") == "eraser") emptyList()
+                val appendPoints = if (inkTool == "eraser" || isTextInk) emptyList()
                     else parsePointList(points, MAX_POINTS_PER_STROKE)
+                val styleMap = payload?.get("style") as? Map<*, *>
+                val anchorPoint = parsePoint(payload?.get("at"))
+                    ?: parsePoint(payload?.get("position"))
+                    ?: parsePoint(payload?.get("origin"))
+                    ?: pointFromXY(payload?.get("x"), payload?.get("y"))
+                    ?: if (isTextInk || commandType?.lowercase(Locale.ROOT)?.let {
+                            it.endsWith("label") || it.endsWith("platter") || it.endsWith("text1")
+                        } == true) {
+                        parsePoint((ink?.get("points") as? List<*>)?.firstOrNull())
+                            ?: parsePoint((payload?.get("points") as? List<*>)?.firstOrNull())
+                    } else {
+                        null
+                    }
+                val previewColor = (ink?.get("color") as? String)
+                    ?: (payload?.get("color") as? String)
+                    ?: asStringOrJson(styleMap?.get("color"))
+                    ?: asStringOrJson(styleMap?.get("stroke"))
+                    ?: asStringOrJson(styleMap?.get("fill"))
+                val previewTextStyle = asStringOrJson(styleMap?.get("text_style"))
                 previewUpdates += SkydivePreviewUpdate(
                     op = op,
                     commandId = commandId,
@@ -655,6 +693,9 @@ object SkydiveEvents {
                     appendText = appendText,
                     appendPoints = appendPoints,
                     field = field,
+                    anchorPoint = anchorPoint,
+                    color = previewColor,
+                    textStyle = previewTextStyle,
                 )
                 continue
             }
@@ -787,6 +828,40 @@ object SkydiveEvents {
                     style = parseStyle(cmd["style"]),
                 )
             }
+            "angle" -> {
+                val pts = parsePointList(cmd["points"] as? List<*>, 4)
+                val explicitVertex = parsePoint(cmd["vertex"])
+                    ?: parsePoint(cmd["center"])
+                    ?: parsePoint(cmd["at"])
+                    ?: parsePoint(cmd["origin"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                val vertex = explicitVertex
+                    ?: pts.getOrNull(1)
+                    ?: pts.firstOrNull()
+                    ?: SkydivePoint(0.0, 0.0)
+                val from = parsePoint(cmd["from"])
+                    ?: parsePoint(cmd["ray1"])
+                    ?: parsePoint(cmd["start"])
+                    ?: parsePoint(cmd["a"])
+                    ?: if (explicitVertex == null && pts.size >= 3) pts[0] else pts.getOrNull(0)?.takeIf { explicitVertex != null }
+                val to = parsePoint(cmd["to"])
+                    ?: parsePoint(cmd["ray2"])
+                    ?: parsePoint(cmd["end"])
+                    ?: parsePoint(cmd["b"])
+                    ?: if (explicitVertex == null && pts.size >= 3) pts[2] else pts.getOrNull(1)?.takeIf { explicitVertex != null }
+                val label = ((cmd["label"] as? String) ?: (cmd["text"] as? String))?.take(MAX_TEXT_CHARS)
+                SkydiveCommand.DrawAngle(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    vertex = vertex,
+                    from = from,
+                    to = to,
+                    radius = asDouble(cmd["radius"]),
+                    startDegrees = asDouble(cmd["start_degrees"]) ?: asDouble(cmd["start_angle"]),
+                    endDegrees = asDouble(cmd["end_degrees"]) ?: asDouble(cmd["end_angle"]) ?: asDouble(cmd["degrees"]),
+                    label = label,
+                    style = parseStyle(cmd["style"]),
+                )
+            }
             "line" -> {
                 val from = parsePoint(cmd["from"]) ?: parsePoint(cmd["origin"]) ?: SkydivePoint(0.0, 0.0)
                 val to = parsePoint(cmd["to"]) ?: parsePoint(cmd["at"]) ?: from
@@ -804,6 +879,7 @@ object SkydiveEvents {
             )
             "platter" -> {
                 val at = parsePoint(cmd["at"])
+                    ?: parsePoint(cmd["position"])
                     ?: parsePoint(cmd["origin"])
                     ?: pointFromXY(cmd["x"], cmd["y"])
                 SkydiveCommand.DrawPlatter(
@@ -817,6 +893,7 @@ object SkydiveEvents {
             }
             "label" -> {
                 val at = parsePoint(cmd["at"])
+                    ?: parsePoint(cmd["position"])
                     ?: parsePoint(cmd["origin"])
                     ?: pointFromXY(cmd["x"], cmd["y"])
                 val text = ((cmd["text"] as? String) ?: (cmd["title"] as? String) ?: "").take(MAX_TEXT_CHARS)
@@ -893,6 +970,7 @@ object SkydiveEvents {
                 direct
             } else {
                 parsePoint(raw["at"])
+                    ?: parsePoint(raw["position"])
                     ?: parsePoint(raw["point"])
                     ?: parsePoint(raw["origin"])
                     ?: parsePoint(raw["center"])

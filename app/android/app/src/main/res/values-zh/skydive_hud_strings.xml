@@ -1,24 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="skydive_hud_connecting">连接中…</string>
-    <string name="skydive_hud_reconnecting">重连中…</string>
-    <string name="skydive_hud_reconnect_attempt">重连中 %1$d/%2$d</string>
+    <string name="skydive_hud_connecting">连接中</string>
+    <string name="skydive_hud_reconnecting">重连中</string>
+    <string name="skydive_hud_reconnect_attempt">重连 %1$d/%2$d</string>
     <string name="skydive_hud_paused">安全暂停</string>
-    <string name="skydive_hud_voice">语音控屏中</string>
-    <string name="skydive_hud_muted">麦克风已静音</string>
-    <string name="skydive_hud_running">Skydive 运行中</string>
-    <string name="skydive_hud_waiting">等待确认</string>
+    <string name="skydive_hud_voice_badge">语音</string>
+    <string name="skydive_hud_muted_badge">静音</string>
+    <string name="skydive_hud_steps_badge">%1$d步</string>
+    <string name="skydive_hud_waiting">需确认</string>
     <string name="skydive_hud_confirm">允许 Skydive 继续操作吗？</string>
     <string name="skydive_hud_deny">拒绝</string>
     <string name="skydive_hud_allow">允许继续</string>
     <string name="skydive_hud_mute">关闭麦克风</string>
     <string name="skydive_hud_unmute">打开麦克风</string>
     <string name="skydive_hud_clear">清空标注（%1$d 个）</string>
-    <string name="skydive_hud_reply">追加指令</string>
+    <string name="skydive_hud_reply">追问或发指令</string>
     <string name="skydive_hud_draft">追问或补充指令…</string>
     <string name="skydive_hud_failed">发送失败，已保留输入内容</string>
-    <string name="skydive_hud_drawing">正在标注</string>
-    <string name="skydive_hud_scrolling">正在滑动</string>
-    <string name="skydive_hud_opening">正在打开应用</string>
-    <string name="skydive_hud_gesture">正在调整视图</string>
 </resources>

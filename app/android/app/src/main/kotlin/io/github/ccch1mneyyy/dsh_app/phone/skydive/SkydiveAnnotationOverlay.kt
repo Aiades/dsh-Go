@@ -64,12 +64,31 @@ internal class SkydiveAnnotationStore(
             val strokeWidth: Float,
         ) : DrawableItem()
 
+        data class Angle(
+            override val id: String?,
+            val vertex: SkydivePoint,
+            val from: SkydivePoint?,
+            val to: SkydivePoint?,
+            val radius: Double?,
+            val startDegrees: Float,
+            val sweepDegrees: Float,
+            val normalizedVertex: Boolean,
+            val normalizedRays: Boolean,
+            val normalizedRadius: Boolean,
+            val label: String?,
+            val strokeColor: Int,
+            val strokeWidth: Float,
+        ) : DrawableItem()
+
         data class Polyline(
             override val id: String?,
             val points: List<SkydivePoint>,
             val normalized: Boolean,
             val color: Int,
             val strokeWidth: Float,
+            val tool: String = "pen",
+            val arrowEnd: Boolean = false,
+            val expiresAtMs: Long? = null,
         ) : DrawableItem()
 
         data class Label(
@@ -78,9 +97,15 @@ internal class SkydiveAnnotationStore(
             val text: String,
             val normalized: Boolean,
             val accentColor: Int,
+            val fillColor: Int? = null,
+            val textStyle: String? = null,
+            val preferredSize: SkydiveSize? = null,
+            val normalizedSize: Boolean = false,
             val isPlatter: Boolean = false,
+            val streaming: Boolean = false,
+            val commandId: String? = null,
             val start: Long,
-            val end: Long = start + readingTime(text),
+            val end: Long = start + readingTime(text, isPlatter),
         ) : DrawableItem()
     }
 
@@ -125,7 +150,66 @@ internal class SkydiveAnnotationStore(
 
     fun expire(now: Long): Boolean = synchronized(lock) {
         if ((preview?.end ?: Long.MAX_VALUE) <= now) preview = null
-        val removed = items.removeAll { it is DrawableItem.Label && it.end <= now }
+        val removed = items.removeAll {
+            (it is DrawableItem.Label && it.end <= now) ||
+                (it is DrawableItem.Polyline && (it.expiresAtMs ?: Long.MAX_VALUE) <= now)
+        }
+        if (removed) cached = null
+        removed
+    }
+
+    /**
+     * Creates or incrementally updates an anchored streaming callout in-place so positioned
+     * `begin`/`delta` previews grow smoothly beside the target control and finalize without flashing.
+     */
+    fun upsertStreamingCallout(
+        commandId: String,
+        at: SkydivePoint,
+        text: String,
+        accentColor: Int = DEFAULT_COLOR_ARGB,
+        textStyle: String? = null,
+        isPlatter: Boolean = false,
+    ): Boolean {
+        val bounded = text.trim().take(MAX_TEXT_CHARS)
+        if (bounded.isEmpty() || !validPoint(at)) return false
+        synchronized(lock) {
+            val now = clock()
+            val existing = items.lastOrNull {
+                it is DrawableItem.Label && it.commandId == commandId
+            } as? DrawableItem.Label
+            if (existing != null && existing.text == bounded && existing.at == at && existing.streaming) {
+                return false
+            }
+            val start = existing?.start ?: now
+            val updated = DrawableItem.Label(
+                id = existing?.id ?: commandId,
+                at = at,
+                text = bounded,
+                normalized = isNormalized(at),
+                accentColor = accentColor,
+                fillColor = existing?.fillColor,
+                textStyle = textStyle ?: existing?.textStyle,
+                preferredSize = existing?.preferredSize,
+                normalizedSize = existing?.normalizedSize ?: false,
+                isPlatter = isPlatter || (existing?.isPlatter == true),
+                streaming = true,
+                commandId = commandId,
+                start = start,
+                end = now + STREAMING_CALLOUT_TIMEOUT_MS,
+            )
+            if (existing != null) {
+                items.remove(existing)
+                cached = null
+                items.addLast(updated)
+            } else {
+                appendItem(updated)
+            }
+            return true
+        }
+    }
+
+    fun cancelStreamingCallout(commandId: String): Boolean = synchronized(lock) {
+        val removed = items.removeAll { it is DrawableItem.Label && it.commandId == commandId && it.streaming }
         if (removed) cached = null
         removed
     }
@@ -167,7 +251,7 @@ internal class SkydiveAnnotationStore(
                 return finishCaption(commandId, cmd.text, cmd.style)
             }
             if (cmd !is SkydiveCommand.ClearAnnotations) removePreviewLabel(commandId)
-            applyLocked(cmd)
+            applyLocked(commandId, cmd)
         }
     }
 
@@ -252,7 +336,7 @@ internal class SkydiveAnnotationStore(
         }
     }
 
-    private fun applyLocked(cmd: SkydiveCommand): ApplyResult {
+    private fun applyLocked(commandId: String, cmd: SkydiveCommand): ApplyResult {
         return when (cmd) {
             SkydiveCommand.ClearAnnotations -> {
                 val had = clearAll()
@@ -359,6 +443,43 @@ internal class SkydiveAnnotationStore(
                 )
                 ApplyResult.Ok(items.size, changed = true)
             }
+            is SkydiveCommand.DrawAngle -> {
+                if (!validPoint(cmd.vertex) ||
+                    (cmd.from != null && !validPoint(cmd.from)) ||
+                    (cmd.to != null && !validPoint(cmd.to)) ||
+                    (cmd.radius != null && !validPositive(cmd.radius))
+                ) {
+                    return ApplyResult.Error("malformed_drawing")
+                }
+                val normVertex = isNormalized(cmd.vertex)
+                val normRays = (cmd.from == null || isNormalized(cmd.from)) &&
+                    (cmd.to == null || isNormalized(cmd.to)) &&
+                    normVertex
+                val normRadius = cmd.radius?.let { it <= 1.0 } ?: false
+                val stroke = parseDrawingColor(cmd.style.stroke ?: cmd.style.color, DEFAULT_COLOR_ARGB)
+                val sw = (cmd.style.width?.toFloat() ?: 3.5f).coerceIn(1f, 24f)
+                val startDeg = (cmd.startDegrees ?: 0.0).toFloat()
+                val rawEnd = cmd.endDegrees ?: (startDeg + 45.0)
+                val sweep = (rawEnd - startDeg).toFloat().let { if (it == 0f) 45f else it }
+                appendItem(
+                    DrawableItem.Angle(
+                        id = cmd.id,
+                        vertex = cmd.vertex,
+                        from = cmd.from,
+                        to = cmd.to,
+                        radius = cmd.radius,
+                        startDegrees = startDeg,
+                        sweepDegrees = sweep,
+                        normalizedVertex = normVertex,
+                        normalizedRays = normRays,
+                        normalizedRadius = normRadius,
+                        label = cmd.label?.trim()?.take(48)?.takeIf { it.isNotEmpty() },
+                        strokeColor = stroke,
+                        strokeWidth = sw,
+                    ),
+                )
+                ApplyResult.Ok(items.size, changed = true)
+            }
             is SkydiveCommand.DrawLine -> {
                 if (!validPoint(cmd.from) || !validPoint(cmd.to)) {
                     return ApplyResult.Error("malformed_drawing")
@@ -373,6 +494,8 @@ internal class SkydiveAnnotationStore(
                         normalized = pts.all(::isNormalized),
                         color = stroke,
                         strokeWidth = sw,
+                        tool = "line",
+                        arrowEnd = true,
                     ),
                 )
                 ApplyResult.Ok(items.size, changed = true)
@@ -398,21 +521,30 @@ internal class SkydiveAnnotationStore(
             is SkydiveCommand.DrawPlatter -> {
                 if (!validPoint(cmd.at)) return ApplyResult.Error("malformed_drawing")
                 val accent = parseDrawingColor(cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill, DEFAULT_COLOR_ARGB)
+                val customFill = cmd.style.fill?.let { parseDrawingColor(it, accent) }
                 val text = cmd.text?.trim()?.take(MAX_TEXT_CHARS).orEmpty()
+                val normOrigin = isNormalized(cmd.at)
                 if (text.isNotEmpty()) {
+                    val prefSize = cmd.size?.takeIf { validPositive(it.width) && validPositive(it.height) }
+                    val normSize = if (prefSize != null) (prefSize.width <= 1.0 && prefSize.height <= 1.0) else normOrigin
                     appendItem(
                         DrawableItem.Label(
                             id = cmd.id,
                             at = cmd.at,
                             text = text,
-                            normalized = isNormalized(cmd.at),
+                            normalized = normOrigin,
                             accentColor = accent,
+                            fillColor = customFill,
+                            textStyle = cmd.style.textStyle,
+                            preferredSize = prefSize,
+                            normalizedSize = normSize,
                             isPlatter = true,
+                            streaming = false,
+                            commandId = commandId,
                             start = clock(),
                         ),
                     )
                 } else {
-                    val normOrigin = isNormalized(cmd.at)
                     val w = cmd.size?.width ?: if (normOrigin) 0.28 else 140.0
                     val h = cmd.size?.height ?: if (normOrigin) 0.06 else 44.0
                     val normSize = if (cmd.size != null) (w <= 1.0 && h <= 1.0) else normOrigin
@@ -425,7 +557,7 @@ internal class SkydiveAnnotationStore(
                             normalizedOrigin = normOrigin,
                             normalizedSize = normSize,
                             strokeColor = accent,
-                            fillColor = withAlpha(0xFF17181D.toInt(), 0xD8),
+                            fillColor = customFill?.let { withAlpha(it, 0xA8) } ?: withAlpha(0xFF17181D.toInt(), 0xD8),
                             strokeWidth = 2.5f,
                         ),
                     )
@@ -438,6 +570,7 @@ internal class SkydiveAnnotationStore(
                     return ApplyResult.Error("malformed_drawing")
                 }
                 val accent = parseDrawingColor(cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill, DEFAULT_COLOR_ARGB)
+                val customFill = cmd.style.fill?.let { parseDrawingColor(it, accent) }
                 appendItem(
                     DrawableItem.Label(
                         id = cmd.id,
@@ -445,35 +578,41 @@ internal class SkydiveAnnotationStore(
                         text = text,
                         normalized = isNormalized(cmd.at),
                         accentColor = accent,
+                        fillColor = customFill,
+                        textStyle = cmd.style.textStyle,
+                        streaming = false,
+                        commandId = commandId,
                         start = clock(),
                     ),
                 )
                 ApplyResult.Ok(items.size, changed = true)
             }
-            is SkydiveCommand.DrawInk -> applyInkLocked(cmd)
+            is SkydiveCommand.DrawInk -> applyInkLocked(commandId, cmd)
             else -> ApplyResult.Error("unsupported_drawing")
         }
     }
 
-    private fun applyInkLocked(cmd: SkydiveCommand.DrawInk): ApplyResult {
+    private fun applyInkLocked(commandId: String, cmd: SkydiveCommand.DrawInk): ApplyResult {
         when (cmd.gesture) {
             "lift", "move", "hold", "on", "off" -> return ApplyResult.Ok(items.size, changed = false)
             "copy", "cut", "paste" -> return ApplyResult.Error("unsupported_drawing")
             "stroke", "down" -> Unit
             else -> return ApplyResult.Error("unsupported_drawing")
         }
-        val tool = cmd.tool
+        val tool = cmd.tool.trim().lowercase(Locale.ROOT)
         if (tool == "bg" || tool == "selection") {
             return ApplyResult.Error("unsupported_drawing")
         }
-        val pts = cmd.points.take(MAX_POINTS_PER_STROKE)
-        if (pts.isEmpty() || !pts.all(::validPoint)) {
-            return ApplyResult.Error("malformed_drawing")
-        }
         val color = parseDrawingColor(cmd.color, DEFAULT_COLOR_ARGB)
-        if (tool == "text1") {
+        if (tool == "text1" || tool == "text" || tool == "label") {
             val text = cmd.text?.trim()?.take(MAX_TEXT_CHARS).orEmpty()
             if (text.isEmpty()) return ApplyResult.Error("malformed_drawing")
+            val pts = cmd.points.take(MAX_POINTS_PER_STROKE)
+            if (pts.isEmpty()) {
+                // Forgiving fallback: unanchored text ink routes smoothly to caption instead of failing.
+                return finishCaption(commandId, text, SkydiveCommandStyle(color = cmd.color))
+            }
+            if (!pts.all(::validPoint)) return ApplyResult.Error("malformed_drawing")
             val anchor = pts.first()
             appendItem(
                 DrawableItem.Label(
@@ -482,12 +621,27 @@ internal class SkydiveAnnotationStore(
                     text = text,
                     normalized = isNormalized(anchor),
                     accentColor = color,
+                    streaming = false,
+                    commandId = commandId,
                     start = clock(),
                 ),
             )
             return ApplyResult.Ok(items.size, changed = true)
         }
-        if (tool == "pen" || tool in PEN_TOOLS) {
+        val pts = cmd.points.take(MAX_POINTS_PER_STROKE)
+        if (pts.isEmpty() || !pts.all(::validPoint)) {
+            return ApplyResult.Error("malformed_drawing")
+        }
+        val normalizedTool = when (tool) {
+            "highlighter", "marker" -> "pen2"
+            "dashed", "dash" -> "pen3"
+            "arrow" -> "pen"
+            "laser", "pointer" -> "laser"
+            else -> tool
+        }
+        val arrowEnd = tool == "arrow"
+        val laserExpiry = if (normalizedTool == "laser") clock() + LASER_TTL_MS else null
+        if (normalizedTool == "pen" || normalizedTool == "laser" || normalizedTool in PEN_TOOLS) {
             val sw = (cmd.size?.toFloat() ?: 4.0f).coerceIn(1.5f, 24f)
             appendItem(
                 DrawableItem.Polyline(
@@ -496,6 +650,9 @@ internal class SkydiveAnnotationStore(
                     normalized = pts.all(::isNormalized),
                     color = color,
                     strokeWidth = sw,
+                    tool = normalizedTool,
+                    arrowEnd = arrowEnd,
+                    expiresAtMs = laserExpiry,
                 ),
             )
             return ApplyResult.Ok(items.size, changed = true)
@@ -506,7 +663,32 @@ internal class SkydiveAnnotationStore(
     private fun appendItem(item: DrawableItem) {
         cached = null
         if (item is DrawableItem.Label) {
-            items.removeAll { it is DrawableItem.Label && it.at == item.at }
+            val normText = SkydiveCaptionDeduper.normalize(item.text)
+            val existingDup = items.lastOrNull {
+                it is DrawableItem.Label &&
+                    ((!item.commandId.isNullOrEmpty() && it.commandId == item.commandId) ||
+                        it.at == item.at ||
+                        (!item.id.isNullOrEmpty() && it.id == item.id) ||
+                        (normText.isNotEmpty() &&
+                            SkydiveCaptionDeduper.normalize(it.text) == normText &&
+                            item.start - it.start <= SkydiveCaptionDeduper.DEFAULT_WINDOW_MS))
+            } as? DrawableItem.Label
+            if (existingDup != null) {
+                items.remove(existingDup)
+                // Keep original start when identical text refreshes or streaming preview finalizes in-place.
+                val sameCommand = !item.commandId.isNullOrEmpty() && existingDup.commandId == item.commandId
+                val sameText = SkydiveCaptionDeduper.normalize(existingDup.text) == normText && normText.isNotEmpty()
+                val refreshed = if (sameCommand || sameText) {
+                    item.copy(
+                        start = existingDup.start,
+                        end = item.start + readingTime(item.text, item.isPlatter),
+                    )
+                } else {
+                    item
+                }
+                items.addLast(refreshed)
+                return
+            }
         }
         if (!item.id.isNullOrEmpty()) {
             items.removeAll { it.id == item.id }
@@ -533,6 +715,11 @@ internal class SkydiveAnnotationStore(
             is DrawableItem.Label -> listOf(toWireSpace(item.at, item.normalized, wireW, wireH))
             is DrawableItem.Circle -> listOf(toWireSpace(item.center, item.normalizedCenter, wireW, wireH))
             is DrawableItem.Arc -> listOf(toWireSpace(item.center, item.normalizedCenter, wireW, wireH))
+            is DrawableItem.Angle -> buildList {
+                add(toWireSpace(item.vertex, item.normalizedVertex, wireW, wireH))
+                item.from?.let { add(toWireSpace(it, item.normalizedRays, wireW, wireH)) }
+                item.to?.let { add(toWireSpace(it, item.normalizedRays, wireW, wireH)) }
+            }
             is DrawableItem.Rect -> {
                 val (ox, oy) = toWireSpace(item.origin, item.normalizedOrigin, wireW, wireH)
                 val rw = if (item.normalizedSize) item.width * wireW else item.width
@@ -563,8 +750,15 @@ internal class SkydiveAnnotationStore(
     }
 
     companion object {
-        private fun readingTime(text: String) = 2_800L + min(text.length, 100) * 62L
+        internal fun readingTime(text: String, isPlatter: Boolean = false): Long =
+            if (isPlatter || text.length > 100) {
+                (3_600L + min(text.length, 200) * 52L).coerceIn(3_600L, 14_000L)
+            } else {
+                2_800L + min(text.length, 100) * 62L
+            }
 
+        const val STREAMING_CALLOUT_TIMEOUT_MS = 10_000L
+        const val LASER_TTL_MS = 2_200L
         const val MAX_DRAWINGS = 128
         const val MAX_POINTS_PER_STROKE = SkydiveEvents.MAX_POINTS_PER_STROKE
         const val MAX_TEXT_CHARS = SkydiveEvents.MAX_TEXT_CHARS
@@ -722,7 +916,12 @@ class SkydiveAnnotationOverlay(
     }
 
     fun previewStroke(update: SkydivePreviewUpdate) {
-        main.post { canvasView?.stroke?.append(update, wireW, wireH, store.now()) }
+        val lastPt = update.appendPoints.lastOrNull()
+        val yFrac = lastPt?.let { normalizeYFrac(it, wireH) }
+        main.post {
+            canvasView?.stroke?.append(update, wireW, wireH, store.now())
+            if (yFrac != null) feedback?.reportActionY(yFrac)
+        }
     }
 
     fun endStroke(id: String?, commit: Boolean = false) {
@@ -740,47 +939,132 @@ class SkydiveAnnotationOverlay(
     }
 
     fun showPointer(action: ResolvedAction, width: Int, height: Int) {
-        main.post { feedback?.pointer?.show(action, width, height) }
+        val yFrac = actionYFrac(action, height)
+        main.post {
+            feedback?.pointer?.show(action, width, height)
+            if (yFrac != null) feedback?.reportActionY(yFrac)
+        }
     }
 
     fun clearPointer() {
         main.post { feedback?.pointer?.clear() }
     }
 
+    fun upsertStreamingCallout(
+        commandId: String,
+        at: SkydivePoint,
+        text: String,
+        accentColor: Int = SkydiveAnnotationStore.DEFAULT_COLOR_ARGB,
+        textStyle: String? = null,
+        isPlatter: Boolean = false,
+    ) {
+        val changed = store.upsertStreamingCallout(commandId, at, text, accentColor, textStyle, isPlatter)
+        val yFrac = normalizeYFrac(at, wireH)
+        if (changed) {
+            main.post {
+                if (canvasView == null) attachOnMain()
+                feedback?.reportActionY(yFrac)
+                canvasView?.invalidate()
+            }
+        }
+    }
+
+    fun cancelStreamingCallout(commandId: String) {
+        if (store.cancelStreamingCallout(commandId)) {
+            main.post { canvasView?.invalidate() }
+        }
+    }
+
     internal fun applyCommand(commandId: String, cmd: SkydiveCommand): SkydiveAnnotationStore.ApplyResult {
         val result = store.applyCommand(commandId, cmd, wireW, wireH)
         if (result is SkydiveAnnotationStore.ApplyResult.Ok && result.changed) {
+            val yFrac = commandYFrac(cmd, wireH)
             main.post {
                 if (canvasView == null && (store.count() > 0 || store.snapshot().second != null)) attachOnMain()
+                if (yFrac != null) feedback?.reportActionY(yFrac)
                 canvasView?.invalidate()
             }
         }
         return result
     }
 
-    fun setPreviewLabel(commandId: String, text: String) {
-        if (!store.setPreviewLabel(commandId, text)) return
-        canvasView?.postInvalidateOnAnimation() ?: main.post {
-            if (canvasView == null && store.snapshot().second != null) attachOnMain()
+    fun updateSubtitle(commandId: String?, text: String, streaming: Boolean, accentColor: Int? = null) {
+        main.post {
+            if (feedback == null) attachOnMain()
+            feedback?.subtitle?.updateSubtitle(commandId, text, streaming, accentColor)
         }
+    }
+
+    fun cancelSubtitle(commandId: String? = null) {
+        main.post {
+            feedback?.subtitle?.cancelSubtitle(commandId)
+        }
+    }
+
+    fun setPreviewLabel(commandId: String, text: String) {
+        updateSubtitle(commandId, text, streaming = true)
     }
 
     fun removePreviewLabel(commandId: String) {
-        if (store.removePreviewLabel(commandId)) {
-            canvasView?.postInvalidateOnAnimation()
-        }
+        cancelSubtitle(commandId)
     }
 
-    fun clearAll() {
+    /** Clears page shapes and anchored callouts without disturbing active bottom subtitles. */
+    fun clearDrawingsOnly() {
         endStroke(null)
         if (store.clearAll()) {
             main.post { canvasView?.invalidate() }
         }
     }
 
+    fun clearAll() {
+        endStroke(null)
+        main.post { feedback?.subtitle?.clearAll() }
+        if (store.clearAll()) {
+            main.post { canvasView?.invalidate() }
+        }
+    }
+
+    private fun normalizeYFrac(pt: SkydivePoint, wh: Int): Float {
+        val raw = if (SkydiveAnnotationStore.isNormalized(pt)) pt.y else pt.y / wh.coerceAtLeast(1)
+        return raw.toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun actionYFrac(action: ResolvedAction, heightPx: Int): Float? {
+        if (heightPx <= 0) return null
+        val yPx: Float = when (action) {
+            is ResolvedAction.Hover -> action.y.toFloat()
+            is ResolvedAction.Tap -> action.y.toFloat()
+            is ResolvedAction.LongPress -> action.y.toFloat()
+            is ResolvedAction.TouchDown -> action.y.toFloat()
+            is ResolvedAction.TouchMove -> action.y.toFloat()
+            is ResolvedAction.TouchUp -> action.y.toFloat()
+            is ResolvedAction.Swipe -> maxOf(action.y0, action.y1).toFloat()
+            is ResolvedAction.Pinch -> action.cy.toFloat()
+            else -> return null
+        }
+        return (yPx / heightPx.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun commandYFrac(cmd: SkydiveCommand, wh: Int): Float? = when (cmd) {
+        is SkydiveCommand.DrawRect -> normalizeYFrac(cmd.origin, wh)
+        is SkydiveCommand.DrawCircle -> normalizeYFrac(cmd.center, wh)
+        is SkydiveCommand.DrawArc -> normalizeYFrac(cmd.center, wh)
+        is SkydiveCommand.DrawAngle -> normalizeYFrac(cmd.vertex, wh)
+        is SkydiveCommand.DrawLine -> maxOf(normalizeYFrac(cmd.from, wh), normalizeYFrac(cmd.to, wh))
+        is SkydiveCommand.DrawPolyline -> cmd.points.maxOfOrNull { normalizeYFrac(it, wh) }
+        is SkydiveCommand.DrawLabel -> normalizeYFrac(cmd.at, wh)
+        is SkydiveCommand.DrawPlatter -> normalizeYFrac(cmd.at, wh)
+        is SkydiveCommand.DrawInk -> cmd.points.maxOfOrNull { normalizeYFrac(it, wh) }
+        else -> null
+    }
+
     fun detach() {
         store.clearAll()
-        main.post { detachOnMain() }
+        main.post {
+            feedback?.subtitle?.clearAll()
+            detachOnMain()
+        }
     }
 
     private fun attachOnMain() {
@@ -810,9 +1094,9 @@ class SkydiveAnnotationOverlay(
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
-            val layer = if (foreground) SkydiveScreenFeedback(view, target.windowManager) else null
+            val layer = SkydiveScreenFeedback(view, target.windowManager, foreground)
             val added = runCatching {
-                target.windowManager.addView(layer ?: view, params)
+                target.windowManager.addView(layer, params)
                 true
             }.getOrDefault(false)
             if (added) {
@@ -875,22 +1159,28 @@ class SkydiveAnnotationOverlay(
                 sourceH = wh
                 ink.reset()
             }
-            val (items, preview) = store.snapshot()
+            val (items, _) = store.snapshot()
             var animating = ink.draw(canvas, items, ww, wh, width, height, now, animate)
             if (stroke.draw(canvas, now, animate)) animating = true
-            var deadline = preview?.end ?: Long.MAX_VALUE
-            callouts.beginFrame()
-            if (preview != null && preview.end > now) {
-                if (callouts.preview(canvas, preview, now, animate)) animating = true
-            }
+            var deadline = Long.MAX_VALUE
+            callouts.beginFrame(now)
             for (i in items.indices.reversed()) {
-                val label = items[i] as? SkydiveAnnotationStore.DrawableItem.Label ?: continue
+                val item = items[i]
+                if (item is SkydiveAnnotationStore.DrawableItem.Polyline) {
+                    val exp = item.expiresAtMs
+                    if (exp != null) deadline = min(deadline, exp)
+                    continue
+                }
+                val label = item as? SkydiveAnnotationStore.DrawableItem.Label ?: continue
                 deadline = min(deadline, label.end)
                 if (label.end <= now) continue
                 val x = label.at.x.toFloat() * width / (if (label.normalized) 1 else ww)
                 val y = label.at.y.toFloat() * height / (if (label.normalized) 1 else wh)
-                if (callouts.label(canvas, label, x, y, now, animate)) animating = true
+                if (callouts.label(canvas, label, x, y, ww, wh, width.toFloat(), height.toFloat(), now, animate)) {
+                    animating = true
+                }
             }
+            callouts.endFrame()
             if (deadline <= now) {
                 if (store.expire(now)) onCountChanged(store.count())
                 animating = true

@@ -577,4 +577,59 @@ class SkydiveProtocolTest {
         assertEquals(SkydiveEvents.MAX_TEXT_CHARS, (byId["d_lbl"] as SkydiveCommand.DrawLabel).text.length)
         assertEquals(SkydiveEvents.MAX_TEXT_CHARS, (byId["c_cfm"] as SkydiveCommand.Confirm).text!!.length)
     }
+
+    @Test fun parseAnchoredPreviewsPositionAliasAndAngleWhilePreservingHandshakeContract() {
+        // Handshake drawing.supported MUST stay strictly ["ink", "annotations.clear"].
+        val handshake = SkydiveHandshakeClient.buildHandshakeBody("v=0\r\n", SkydiveSessionConfig(enableDrawing = true))
+        @Suppress("UNCHECKED_CAST")
+        val hsRoot = Json.parse(handshake) as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val hsComputer = (hsRoot["session"] as Map<String, Any?>)["computer"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val hsDrawing = hsComputer["drawing"] as Map<String, Any?>
+        assertEquals(listOf("ink", "annotations.clear"), hsDrawing["supported"])
+
+        val raw = """
+            {
+              "type": "computer.commands",
+              "updates": [
+                {"op": "begin", "id": "pv_txt_ink", "preview": {"type": "computer.ink", "ink": {"tool": "text1", "points": [[0.42, 0.58]], "color": "cyan", "text": "点击"}}},
+                {"op": "begin", "id": "pv_lbl_pos", "preview": {"type": "computer.label", "position": [0.2, 0.3], "text": "选项 A", "style": {"text_style": "title"}}},
+                {"op": "ready", "id": "r_pos_lbl", "command": {"type": "computer.label", "position": {"x": 0.7, "y": 0.8}, "text": "底部按钮"}},
+                {"op": "ready", "id": "r_angle_pts", "command": {"type": "computer.angle", "points": [[0.2, 0.5], [0.5, 0.5], [0.5, 0.2]], "label": "90°"}},
+                {"op": "ready", "id": "r_angle_deg", "command": {"type": "angle", "vertex": [240, 500], "radius": 48, "start_degrees": 0, "end_degrees": 60, "text": "60°"}}
+              ]
+            }
+        """.trimIndent()
+        val ev = SkydiveEvents.parseServerEvent(raw) as SkydiveServerEvent.ComputerCommands
+        assertEquals(2, ev.previewUpdates.size)
+        val pvInk = ev.previewUpdates[0]
+        assertEquals(SkydivePoint(0.42, 0.58), pvInk.anchorPoint)
+        assertTrue("text1 ink preview must not leak anchor point into stroke points", pvInk.appendPoints.isEmpty())
+        assertEquals("cyan", pvInk.color)
+        assertEquals("点击", pvInk.preview)
+
+        val pvLbl = ev.previewUpdates[1]
+        assertEquals(SkydivePoint(0.2, 0.3), pvLbl.anchorPoint)
+        assertEquals("title", pvLbl.textStyle)
+
+        val byId = ev.updates.associateBy({ it.commandId }, { it.command })
+        val posLbl = byId["r_pos_lbl"] as SkydiveCommand.DrawLabel
+        assertTrue(posLbl.positioned)
+        assertEquals(SkydivePoint(0.7, 0.8), posLbl.at)
+
+        val angPts = byId["r_angle_pts"] as SkydiveCommand.DrawAngle
+        assertEquals(SkydivePoint(0.5, 0.5), angPts.vertex)
+        assertEquals(SkydivePoint(0.2, 0.5), angPts.from)
+        assertEquals(SkydivePoint(0.5, 0.2), angPts.to)
+        assertEquals("90°", angPts.label)
+
+        val angDeg = byId["r_angle_deg"] as SkydiveCommand.DrawAngle
+        assertEquals(SkydivePoint(240.0, 500.0), angDeg.vertex)
+        assertEquals(48.0, angDeg.radius!!, 0.01)
+        assertEquals(0.0, angDeg.startDegrees!!, 0.01)
+        assertEquals(60.0, angDeg.endDegrees!!, 0.01)
+        assertEquals("60°", angDeg.label)
+        assertEquals("computer.angle", SkydiveEvents.commandTypeName(angDeg))
+    }
 }

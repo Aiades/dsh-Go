@@ -64,6 +64,8 @@ class SkydiveWebRtcSession(
         fun onDataChannelMessage(text: String)
         fun onDataChannelClosed()
         fun onKeyFrameRequested()
+        /** Static-screen keepalive IDR request (separate from urgent PLI / connect IDR). */
+        fun onKeepaliveKeyFrameRequested() = onKeyFrameRequested()
         fun onError(code: String, message: String)
     }
 
@@ -632,7 +634,7 @@ class SkydiveWebRtcSession(
                     if (closed.get() || !connected.get()) return@scheduleAtFixedRate
                     // MediaCodec already repeats static frames. Never stamp an old frame as new.
                     if (!videoPaused && System.nanoTime() - lastEmitElapsedNs.get() >= KEEPALIVE_INTERVAL_NS) {
-                        listener.onKeyFrameRequested()
+                        listener.onKeepaliveKeyFrameRequested()
                     }
                 },
                 KEEPALIVE_POLL_MS,
@@ -801,7 +803,7 @@ class SkydiveWebRtcSession(
         private const val STREAM_ID = "stream0"
         private const val DATA_CHANNEL_LABEL = "skydive_v1"
         private const val SDP_OP_TIMEOUT_MS = 10_000L
-        private const val KEEPALIVE_INTERVAL_NS = 200_000_000L
+        private const val KEEPALIVE_INTERVAL_NS = 1_200_000_000L
         private const val KEEPALIVE_POLL_MS = 200L
         private const val FPS_WINDOW_NS = 1_000_000_000L
         private val LINK_LOCAL_IPV6_REGEX = Regex("(?i)(?:^|\\s)fe[89ab][0-9a-f]:")
