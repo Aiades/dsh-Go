@@ -25,7 +25,6 @@ class PassthroughH264EncoderFactory(
 
     private val queueLock = Any()
     private val pendingFrames = ArrayDeque<QueuedFrame>(MAX_PENDING_FRAMES)
-    private var lastIdr: PackedFrame? = null
 
     private val bufferLock = Any()
     private var reusableBuffer: JavaI420Buffer? = null
@@ -80,9 +79,6 @@ class PassthroughH264EncoderFactory(
 
     internal fun enqueueFrame(frame: PackedFrame, timestampNs: Long) {
         synchronized(queueLock) {
-            if (frame.isKeyFrame) {
-                lastIdr = frame
-            }
             if (pendingFrames.size >= MAX_PENDING_FRAMES) {
                 val nonKeyIdx = pendingFrames.indexOfFirst { !it.frame.isKeyFrame }
                 if (nonKeyIdx >= 0) {
@@ -95,11 +91,10 @@ class PassthroughH264EncoderFactory(
         }
     }
 
+    fun discardPendingFrames() = synchronized(queueLock) { pendingFrames.clear() }
+
     fun releaseResources() {
-        synchronized(queueLock) {
-            pendingFrames.clear()
-            lastIdr = null
-        }
+        discardPendingFrames()
         synchronized(bufferLock) {
             released = true
             reusableBuffer?.release()
@@ -127,18 +122,9 @@ class PassthroughH264EncoderFactory(
                     repeat(latestIdrIdx + 1) { pendingFrames.removeFirst() }
                     return@synchronized idr
                 }
-                val matchedNonKey = if (pendingFrames.isNotEmpty() &&
-                    pendingFrames.first().timestampNs / 1_000L == targetUs
-                ) {
-                    pendingFrames.removeFirst().frame
-                } else {
-                    null
-                }
-                val cached = lastIdr
-                if (cached != null &&
-                    (matchedNonKey == null || (cached.width == matchedNonKey.width && cached.height == matchedNonKey.height))
-                ) {
-                    return@synchronized cached
+                // A PLI needs a fresh sync frame. An older IDR would rewind the decoded screen.
+                if (pendingFrames.firstOrNull()?.timestampNs?.div(1_000L) == targetUs) {
+                    pendingFrames.removeFirst()
                 }
                 return@synchronized null
             }

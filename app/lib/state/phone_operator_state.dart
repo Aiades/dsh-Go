@@ -96,6 +96,8 @@ final phoneOperatorBridgeProvider = Provider<void>((ref) {
   });
 });
 
+int _skydiveRequestId = 0;
+
 const _skydivePreExecutionFallbackCodes = <String>{
   'missing_plugin',
   'privileged_unavailable',
@@ -126,21 +128,23 @@ Future<Map<String, Object>?> runSkydiveExperimentalOperatorTask(
   }
   if (!ref.mounted || creds == null || cancellation.isCancelled) return null;
 
-  final captureMode = background
-      ? (skydive.nativeStatus.privilegedReady ? SkydiveCaptureMode.backgroundVirtual : skydive.captureMode)
-      : (skydive.captureMode == SkydiveCaptureMode.backgroundVirtual
-            ? (skydive.nativeStatus.privilegedReady
-                  ? SkydiveCaptureMode.mainPrivileged
-                  : SkydiveCaptureMode.mainA11y)
-            : skydive.captureMode);
-
   final channel = ref.read(skydiveChannelProvider);
-  final unlink = cancellation.onCancel(() => unawaited(channel.stopSession()));
+  // The native borrow is authoritative. A stale preference must never move a background task to the main display.
+  var captureMode = background ? SkydiveCaptureMode.backgroundVirtual : skydive.captureMode;
+  if (!background && captureMode == SkydiveCaptureMode.backgroundVirtual) {
+    final native = await channel.status();
+    if (!ref.mounted || cancellation.isCancelled) return null;
+    captureMode = native.privilegedReady ? SkydiveCaptureMode.mainPrivileged : SkydiveCaptureMode.mainA11y;
+  }
+
+  final requestId = ++_skydiveRequestId;
+  final unlink = cancellation.onCancel(() => unawaited(channel.cancelTask(requestId)));
   try {
     final trimmedHint = hint?.trim();
     final prompt = trimmedHint != null && trimmedHint.isNotEmpty ? '$goal\n补充提示：$trimmedHint' : goal;
     final maxDurationSec = (budget.inMilliseconds / 1000).ceil().clamp(1, 600);
     final result = await channel.runOnceTask(
+      requestId: requestId,
       accessToken: creds.accessToken,
       accountId: creds.accountId,
       prompt: prompt,

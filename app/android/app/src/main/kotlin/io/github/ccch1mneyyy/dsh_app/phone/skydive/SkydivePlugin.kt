@@ -10,7 +10,9 @@ import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Flutter platform bridge for Skydive real-time phone control:
@@ -32,6 +34,8 @@ class SkydivePlugin :
     private lateinit var events: EventChannel
     private lateinit var controller: SkydiveController
 
+    // Register before dispatch so an immediate operatorCancel can also cancel a queued start.
+    private val taskCancellations = ConcurrentHashMap<Long, AtomicBoolean>()
     private val main = Handler(Looper.getMainLooper())
     private val taskIo = Executors.newCachedThreadPool { r ->
         Thread(r, "dsh-skydive-plugin-task").apply { isDaemon = true }
@@ -157,9 +161,16 @@ class SkydivePlugin :
                 }
             }
             "runOnceTask" -> {
-                val params = parseStartParams(call, forceOnce = true)
+                val id = call.argument<Number>("requestId")?.toLong()
+                val cancelled = AtomicBoolean()
+                val params = parseStartParams(call, forceOnce = true).copy(taskCancellation = cancelled)
+                if (id != null) taskCancellations[id] = cancelled
                 runAsync(shortControl = false, result = result) {
-                    controller.runOnceTask(params)
+                    try {
+                        controller.runOnceTask(params)
+                    } finally {
+                        if (id != null) taskCancellations.remove(id, cancelled)
+                    }
                 }
             }
             "sendInstruction" -> {
@@ -183,6 +194,9 @@ class SkydivePlugin :
                     controller.setSpeakerMuted(muted)
                 }
             }
+            "setPointerEnabled" -> runAsync(shortControl = true, result = result) {
+                controller.setPointerEnabled(call.argument<Boolean>("enabled") == true)
+            }
             "clearAnnotations" -> runAsync(shortControl = true, result = result) {
                 controller.clearAnnotations()
             }
@@ -200,7 +214,13 @@ class SkydivePlugin :
                 controller.openOverlaySettings()
             }
             "stopSession" -> runAsync(shortControl = true, result = result) {
-                controller.stopSession("user_stopped")
+                val id = call.argument<Number>("requestId")?.toLong()
+                if (id == null) {
+                    controller.stopSession("user_stopped")
+                } else {
+                    taskCancellations[id]?.let { controller.cancelTask(it) }
+                    mapOf("ok" to true)
+                }
             }
             else -> result.notImplemented()
         }
@@ -229,6 +249,7 @@ class SkydivePlugin :
             uiContext = call.argument<Boolean>("uiContext") != false,
             voiceEnabled = call.argument<Boolean>("voiceEnabled") == true,
             voicePlayback = call.argument<Boolean>("voicePlayback") != false,
+            pointerEnabled = !once && call.argument<Boolean>("pointerEnabled") != false,
             drawingEnabled = call.argument<Boolean>("drawingEnabled") != false,
             overlayEnabled = call.argument<Boolean>("overlayEnabled") != false,
         )

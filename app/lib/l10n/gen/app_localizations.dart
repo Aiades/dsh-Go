@@ -49512,6 +49512,834 @@ abstract class L10n {
   /// **'未命名会话'**
   String get autoResumeUntitled;
 
+  /// No description provided for @skydiveCopySuccess.
+  ///
+  /// In zh, this message translates to:
+  /// **'已复制授权链接'**
+  String get skydiveCopySuccess;
+
+  /// No description provided for @skydiveAccount.
+  ///
+  /// In zh, this message translates to:
+  /// **'ChatGPT 账号'**
+  String get skydiveAccount;
+
+  /// No description provided for @skydiveLoginAgain.
+  ///
+  /// In zh, this message translates to:
+  /// **'用浏览器重新登录'**
+  String get skydiveLoginAgain;
+
+  /// No description provided for @skydiveLoginAgainHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'登录后会更新本机的授权'**
+  String get skydiveLoginAgainHint;
+
+  /// No description provided for @skydivePasteCallback.
+  ///
+  /// In zh, this message translates to:
+  /// **'粘贴回调链接'**
+  String get skydivePasteCallback;
+
+  /// No description provided for @skydivePasteCallbackHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'手动粘贴 localhost:1455 回调地址'**
+  String get skydivePasteCallbackHint;
+
+  /// No description provided for @skydiveCopyAuth.
+  ///
+  /// In zh, this message translates to:
+  /// **'复制授权链接'**
+  String get skydiveCopyAuth;
+
+  /// No description provided for @skydiveCopyAuthHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'在其他浏览器中登录'**
+  String get skydiveCopyAuthHint;
+
+  /// No description provided for @skydiveLoggedOut.
+  ///
+  /// In zh, this message translates to:
+  /// **'已退出 ChatGPT 账号'**
+  String get skydiveLoggedOut;
+
+  /// No description provided for @skydiveLoginOk.
+  ///
+  /// In zh, this message translates to:
+  /// **'ChatGPT 登录成功'**
+  String get skydiveLoginOk;
+
+  /// No description provided for @skydiveLoginFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'登录失败'**
+  String get skydiveLoginFailed;
+
+  /// No description provided for @skydivePickScreen.
+  ///
+  /// In zh, this message translates to:
+  /// **'选择操控方式'**
+  String get skydivePickScreen;
+
+  /// No description provided for @skydiveBackground.
+  ///
+  /// In zh, this message translates to:
+  /// **'后台虚拟屏'**
+  String get skydiveBackground;
+
+  /// No description provided for @skydivePrivileged.
+  ///
+  /// In zh, this message translates to:
+  /// **'主屏特权'**
+  String get skydivePrivileged;
+
+  /// No description provided for @skydiveAccessibility.
+  ///
+  /// In zh, this message translates to:
+  /// **'主屏无障碍'**
+  String get skydiveAccessibility;
+
+  /// No description provided for @skydiveBackgroundChoice.
+  ///
+  /// In zh, this message translates to:
+  /// **'后台虚拟屏（特权·不打扰）'**
+  String get skydiveBackgroundChoice;
+
+  /// No description provided for @skydiveBackgroundReady.
+  ///
+  /// In zh, this message translates to:
+  /// **'已连接 {mode}，在独立屏幕上操作'**
+  String skydiveBackgroundReady(String mode);
+
+  /// No description provided for @skydiveBackgroundUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'先连接 Shizuku、无线 ADB 或 Root'**
+  String get skydiveBackgroundUnavailable;
+
+  /// No description provided for @skydiveMainChoice.
+  ///
+  /// In zh, this message translates to:
+  /// **'主屏特权操控（所见即所得）'**
+  String get skydiveMainChoice;
+
+  /// No description provided for @skydiveMainChoiceHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'共享当前屏幕，用特权通道操作'**
+  String get skydiveMainChoiceHint;
+
+  /// No description provided for @skydiveAccessChoice.
+  ///
+  /// In zh, this message translates to:
+  /// **'主屏无障碍操控（免特权）'**
+  String get skydiveAccessChoice;
+
+  /// No description provided for @skydiveAccessReady.
+  ///
+  /// In zh, this message translates to:
+  /// **'无障碍已连接，可共享并操作主屏'**
+  String get skydiveAccessReady;
+
+  /// No description provided for @skydiveAccessUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'需要先启用无障碍服务'**
+  String get skydiveAccessUnavailable;
+
+  /// No description provided for @skydiveOpenDnd.
+  ///
+  /// In zh, this message translates to:
+  /// **'设置不打扰模式'**
+  String get skydiveOpenDnd;
+
+  /// No description provided for @skydiveOpenDndHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接 Shizuku、无线 ADB 或 Root'**
+  String get skydiveOpenDndHint;
+
+  /// No description provided for @skydiveMicBlocked.
+  ///
+  /// In zh, this message translates to:
+  /// **'请前往系统设置授予麦克风权限'**
+  String get skydiveMicBlocked;
+
+  /// No description provided for @skydiveMicDenied.
+  ///
+  /// In zh, this message translates to:
+  /// **'未授予麦克风权限'**
+  String get skydiveMicDenied;
+
+  /// No description provided for @skydiveSendFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'未能发送，已保留输入内容'**
+  String get skydiveSendFailed;
+
+  /// No description provided for @skydiveStopFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'未能停止会话，请重试'**
+  String get skydiveStopFailed;
+
+  /// No description provided for @skydiveHandoffFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'未能移到主屏，请重试'**
+  String get skydiveHandoffFailed;
+
+  /// No description provided for @skydiveTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'Skydive'**
+  String get skydiveTitle;
+
+  /// No description provided for @skydiveApproval.
+  ///
+  /// In zh, this message translates to:
+  /// **'待确认'**
+  String get skydiveApproval;
+
+  /// No description provided for @skydiveSubtitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始后，所选屏幕将共享给 ChatGPT'**
+  String get skydiveSubtitle;
+
+  /// No description provided for @skydiveVoiceSubtitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始后，屏幕和麦克风声音将共享给 ChatGPT'**
+  String get skydiveVoiceSubtitle;
+
+  /// No description provided for @skydiveSharing.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在与 ChatGPT 共享所选屏幕'**
+  String get skydiveSharing;
+
+  /// No description provided for @skydiveVoiceSharing.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在与 ChatGPT 共享屏幕和麦克风声音'**
+  String get skydiveVoiceSharing;
+
+  /// No description provided for @skydiveOptions.
+  ///
+  /// In zh, this message translates to:
+  /// **'高级选项'**
+  String get skydiveOptions;
+
+  /// No description provided for @skydiveSettings.
+  ///
+  /// In zh, this message translates to:
+  /// **'允许操作系统设置'**
+  String get skydiveSettings;
+
+  /// No description provided for @skydiveSettingsHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'只放行系统设置，仍保护金融和安全页面'**
+  String get skydiveSettingsHint;
+
+  /// No description provided for @skydiveContext.
+  ///
+  /// In zh, this message translates to:
+  /// **'提供首屏控件位置'**
+  String get skydiveContext;
+
+  /// No description provided for @skydiveContextHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'无障碍可用时，附带首屏控件坐标以便定位'**
+  String get skydiveContextHint;
+
+  /// No description provided for @skydiveInitialApp.
+  ///
+  /// In zh, this message translates to:
+  /// **'后台屏初始包名（可选）'**
+  String get skydiveInitialApp;
+
+  /// No description provided for @skydiveInitialAppHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'例如 com.android.settings'**
+  String get skydiveInitialAppHint;
+
+  /// No description provided for @skydiveNoAccount.
+  ///
+  /// In zh, this message translates to:
+  /// **'未登录 ChatGPT 账号'**
+  String get skydiveNoAccount;
+
+  /// No description provided for @skydiveLoginWaiting.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在等待浏览器授权'**
+  String get skydiveLoginWaiting;
+
+  /// No description provided for @skydiveLoginHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'需要支持 Skydive 的订阅，登录凭据加密保存在本机'**
+  String get skydiveLoginHint;
+
+  /// No description provided for @skydiveManualHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'浏览器没有自动跳回时可手动粘贴'**
+  String get skydiveManualHint;
+
+  /// No description provided for @skydiveAccountId.
+  ///
+  /// In zh, this message translates to:
+  /// **'账号 {id}'**
+  String skydiveAccountId(String id);
+
+  /// No description provided for @skydiveExpires.
+  ///
+  /// In zh, this message translates to:
+  /// **'授权到期时间 {date} · 点按管理'**
+  String skydiveExpires(String date);
+
+  /// No description provided for @skydivePlan.
+  ///
+  /// In zh, this message translates to:
+  /// **'套餐提示'**
+  String get skydivePlan;
+
+  /// No description provided for @skydiveFree.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前为免费套餐，可能无法使用 Skydive。'**
+  String get skydiveFree;
+
+  /// No description provided for @skydiveUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'未知'**
+  String get skydiveUnknown;
+
+  /// No description provided for @skydiveExpiring.
+  ///
+  /// In zh, this message translates to:
+  /// **'即将过期'**
+  String get skydiveExpiring;
+
+  /// No description provided for @skydivePrivateScreen.
+  ///
+  /// In zh, this message translates to:
+  /// **'{mode} 已就绪，操作不打扰主屏'**
+  String skydivePrivateScreen(String mode);
+
+  /// No description provided for @skydiveSetUpScreen.
+  ///
+  /// In zh, this message translates to:
+  /// **'需要特权通道，点按配置或切换方式'**
+  String get skydiveSetUpScreen;
+
+  /// No description provided for @skydiveChannel.
+  ///
+  /// In zh, this message translates to:
+  /// **'语音与互动'**
+  String get skydiveChannel;
+
+  /// No description provided for @skydiveExperiment.
+  ///
+  /// In zh, this message translates to:
+  /// **'手机任务优先使用 Skydive'**
+  String get skydiveExperiment;
+
+  /// No description provided for @skydiveExperimentHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'常规手机任务会先尝试由 Skydive 执行'**
+  String get skydiveExperimentHint;
+
+  /// No description provided for @skydiveVoice.
+  ///
+  /// In zh, this message translates to:
+  /// **'实时语音'**
+  String get skydiveVoice;
+
+  /// No description provided for @skydiveLocked.
+  ///
+  /// In zh, this message translates to:
+  /// **'会话运行中，停止后可切换'**
+  String get skydiveLocked;
+
+  /// No description provided for @skydiveVoiceHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始后可以直接说出任务'**
+  String get skydiveVoiceHint;
+
+  /// No description provided for @skydivePlayback.
+  ///
+  /// In zh, this message translates to:
+  /// **'播放模型语音回复'**
+  String get skydivePlayback;
+
+  /// No description provided for @skydivePlaybackLive.
+  ///
+  /// In zh, this message translates to:
+  /// **'可在上方控制外放'**
+  String get skydivePlaybackLive;
+
+  /// No description provided for @skydivePlaybackHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'通过扬声器收听实时回复'**
+  String get skydivePlaybackHint;
+
+  /// No description provided for @skydiveDraw.
+  ///
+  /// In zh, this message translates to:
+  /// **'屏幕标注'**
+  String get skydiveDraw;
+
+  /// No description provided for @skydiveDrawHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'让 Skydive 用框线、笔迹和文字指引你'**
+  String get skydiveDrawHint;
+
+  /// No description provided for @skydiveOverlay.
+  ///
+  /// In zh, this message translates to:
+  /// **'悬浮胶囊'**
+  String get skydiveOverlay;
+
+  /// No description provided for @skydiveOverlayHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'跨应用查看字幕、追问和确认操作'**
+  String get skydiveOverlayHint;
+
+  /// No description provided for @skydiveOverlayAccessibility.
+  ///
+  /// In zh, this message translates to:
+  /// **'通过无障碍显示字幕和快捷操作'**
+  String get skydiveOverlayAccessibility;
+
+  /// No description provided for @skydiveOverlayApplication.
+  ///
+  /// In zh, this message translates to:
+  /// **'通过系统悬浮窗显示字幕和快捷操作'**
+  String get skydiveOverlayApplication;
+
+  /// No description provided for @skydiveOpenSettings.
+  ///
+  /// In zh, this message translates to:
+  /// **'去设置'**
+  String get skydiveOpenSettings;
+
+  /// No description provided for @skydiveOverlayMissing.
+  ///
+  /// In zh, this message translates to:
+  /// **'未开启无障碍或悬浮窗，暂时只能在应用内查看反馈。'**
+  String get skydiveOverlayMissing;
+
+  /// No description provided for @skydiveEnable.
+  ///
+  /// In zh, this message translates to:
+  /// **'去开启'**
+  String get skydiveEnable;
+
+  /// No description provided for @skydiveSpeedReasoning.
+  ///
+  /// In zh, this message translates to:
+  /// **'速度与推理'**
+  String get skydiveSpeedReasoning;
+
+  /// No description provided for @skydiveSpeed.
+  ///
+  /// In zh, this message translates to:
+  /// **'模型速度'**
+  String get skydiveSpeed;
+
+  /// No description provided for @skydiveStandard.
+  ///
+  /// In zh, this message translates to:
+  /// **'标准'**
+  String get skydiveStandard;
+
+  /// No description provided for @skydiveFast.
+  ///
+  /// In zh, this message translates to:
+  /// **'极速'**
+  String get skydiveFast;
+
+  /// No description provided for @skydiveCost.
+  ///
+  /// In zh, this message translates to:
+  /// **'极速模式会消耗更多额度'**
+  String get skydiveCost;
+
+  /// No description provided for @skydiveReasoning.
+  ///
+  /// In zh, this message translates to:
+  /// **'推理强度'**
+  String get skydiveReasoning;
+
+  /// No description provided for @skydiveLow.
+  ///
+  /// In zh, this message translates to:
+  /// **'低'**
+  String get skydiveLow;
+
+  /// No description provided for @skydiveMedium.
+  ///
+  /// In zh, this message translates to:
+  /// **'中'**
+  String get skydiveMedium;
+
+  /// No description provided for @skydiveHigh.
+  ///
+  /// In zh, this message translates to:
+  /// **'高'**
+  String get skydiveHigh;
+
+  /// No description provided for @skydiveBrowser.
+  ///
+  /// In zh, this message translates to:
+  /// **'浏览器'**
+  String get skydiveBrowser;
+
+  /// No description provided for @skydiveVersion.
+  ///
+  /// In zh, this message translates to:
+  /// **'系统版本'**
+  String get skydiveVersion;
+
+  /// No description provided for @skydivePromptBattery.
+  ///
+  /// In zh, this message translates to:
+  /// **'打开设置查看电池'**
+  String get skydivePromptBattery;
+
+  /// No description provided for @skydivePromptBrowser.
+  ///
+  /// In zh, this message translates to:
+  /// **'返回桌面并打开浏览器'**
+  String get skydivePromptBrowser;
+
+  /// No description provided for @skydivePromptVersion.
+  ///
+  /// In zh, this message translates to:
+  /// **'打开设置查看系统版本'**
+  String get skydivePromptVersion;
+
+  /// No description provided for @skydiveVoiceHintText.
+  ///
+  /// In zh, this message translates to:
+  /// **'写下任务，或留空后直接说话'**
+  String get skydiveVoiceHintText;
+
+  /// No description provided for @skydiveTaskHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'想让 Skydive 帮你做什么？'**
+  String get skydiveTaskHint;
+
+  /// No description provided for @skydiveStartVoice.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始语音控屏'**
+  String get skydiveStartVoice;
+
+  /// No description provided for @skydiveStart.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始实时控屏'**
+  String get skydiveStart;
+
+  /// No description provided for @skydiveMuted.
+  ///
+  /// In zh, this message translates to:
+  /// **'已静音'**
+  String get skydiveMuted;
+
+  /// No description provided for @skydiveMic.
+  ///
+  /// In zh, this message translates to:
+  /// **'麦克风'**
+  String get skydiveMic;
+
+  /// No description provided for @skydiveSpeakerOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'外放静音'**
+  String get skydiveSpeakerOff;
+
+  /// No description provided for @skydiveSpeakerOn.
+  ///
+  /// In zh, this message translates to:
+  /// **'外放开启'**
+  String get skydiveSpeakerOn;
+
+  /// No description provided for @skydiveInterrupt.
+  ///
+  /// In zh, this message translates to:
+  /// **'打断播报'**
+  String get skydiveInterrupt;
+
+  /// No description provided for @skydiveClearDrawings.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除标记 ({count})'**
+  String skydiveClearDrawings(int count);
+
+  /// No description provided for @skydiveFollowUp.
+  ///
+  /// In zh, this message translates to:
+  /// **'追加指令或追问…'**
+  String get skydiveFollowUp;
+
+  /// No description provided for @skydiveResume.
+  ///
+  /// In zh, this message translates to:
+  /// **'输入指令以恢复操作…'**
+  String get skydiveResume;
+
+  /// No description provided for @skydiveDraft.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接后即可发送…'**
+  String get skydiveDraft;
+
+  /// No description provided for @skydiveLastStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'上次结束原因 · {reason}'**
+  String skydiveLastStop(String reason);
+
+  /// No description provided for @skydiveSafety.
+  ///
+  /// In zh, this message translates to:
+  /// **'安全暂停 · {code}'**
+  String skydiveSafety(String code);
+
+  /// No description provided for @skydiveBlocked.
+  ///
+  /// In zh, this message translates to:
+  /// **'已拦截 · {code}'**
+  String skydiveBlocked(String code);
+
+  /// No description provided for @skydiveHandoff.
+  ///
+  /// In zh, this message translates to:
+  /// **'移到主屏接管'**
+  String get skydiveHandoff;
+
+  /// No description provided for @skydiveWaiting.
+  ///
+  /// In zh, this message translates to:
+  /// **'等待你的确认'**
+  String get skydiveWaiting;
+
+  /// No description provided for @skydiveDeny.
+  ///
+  /// In zh, this message translates to:
+  /// **'拒绝'**
+  String get skydiveDeny;
+
+  /// No description provided for @skydiveApprove.
+  ///
+  /// In zh, this message translates to:
+  /// **'允许继续'**
+  String get skydiveApprove;
+
+  /// No description provided for @skydiveConnecting.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接中'**
+  String get skydiveConnecting;
+
+  /// No description provided for @skydiveReconnecting.
+  ///
+  /// In zh, this message translates to:
+  /// **'重连中'**
+  String get skydiveReconnecting;
+
+  /// No description provided for @skydiveVoiceActive.
+  ///
+  /// In zh, this message translates to:
+  /// **'语音控屏中'**
+  String get skydiveVoiceActive;
+
+  /// No description provided for @skydivePaused.
+  ///
+  /// In zh, this message translates to:
+  /// **'安全暂停'**
+  String get skydivePaused;
+
+  /// No description provided for @skydiveFrames.
+  ///
+  /// In zh, this message translates to:
+  /// **'{count} 帧'**
+  String skydiveFrames(int count);
+
+  /// No description provided for @skydiveForeground.
+  ///
+  /// In zh, this message translates to:
+  /// **'前台应用 · {name}'**
+  String skydiveForeground(String name);
+
+  /// No description provided for @skydiveLatest.
+  ///
+  /// In zh, this message translates to:
+  /// **'回到最新消息'**
+  String get skydiveLatest;
+
+  /// No description provided for @skydivePasteEmpty.
+  ///
+  /// In zh, this message translates to:
+  /// **'请先粘贴回调链接'**
+  String get skydivePasteEmpty;
+
+  /// No description provided for @skydivePasteHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'在浏览器完成登录后，复制地址栏中的 localhost:1455/auth/callback?... 链接，粘贴到下方。'**
+  String get skydivePasteHelp;
+
+  /// No description provided for @skydivePaste.
+  ///
+  /// In zh, this message translates to:
+  /// **'从剪贴板粘贴'**
+  String get skydivePaste;
+
+  /// No description provided for @skydiveLoginFinish.
+  ///
+  /// In zh, this message translates to:
+  /// **'完成登录'**
+  String get skydiveLoginFinish;
+
+  /// No description provided for @skydiveDiagnostics.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接诊断'**
+  String get skydiveDiagnostics;
+
+  /// No description provided for @skydiveTest.
+  ///
+  /// In zh, this message translates to:
+  /// **'测试实时连接'**
+  String get skydiveTest;
+
+  /// No description provided for @skydiveTestHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'检查视频协商、数据通道和网络延迟'**
+  String get skydiveTestHint;
+
+  /// No description provided for @skydiveTesting.
+  ///
+  /// In zh, this message translates to:
+  /// **'检测中'**
+  String get skydiveTesting;
+
+  /// No description provided for @skydiveCheck.
+  ///
+  /// In zh, this message translates to:
+  /// **'自检'**
+  String get skydiveCheck;
+
+  /// No description provided for @skydivePassed.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接正常'**
+  String get skydivePassed;
+
+  /// No description provided for @skydiveFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'自检失败'**
+  String get skydiveFailed;
+
+  /// No description provided for @skydiveHandshake.
+  ///
+  /// In zh, this message translates to:
+  /// **'握手 {time} ms'**
+  String skydiveHandshake(int time);
+
+  /// No description provided for @skydiveReady.
+  ///
+  /// In zh, this message translates to:
+  /// **'就绪 {time} ms'**
+  String skydiveReady(int time);
+
+  /// No description provided for @skydiveUnknownError.
+  ///
+  /// In zh, this message translates to:
+  /// **'未知错误'**
+  String get skydiveUnknownError;
+
+  /// No description provided for @skydiveHintPlan.
+  ///
+  /// In zh, this message translates to:
+  /// **'请检查套餐和地区是否支持 Skydive。'**
+  String get skydiveHintPlan;
+
+  /// No description provided for @skydiveHintAuth.
+  ///
+  /// In zh, this message translates to:
+  /// **'登录已失效，请通过浏览器重新登录。'**
+  String get skydiveHintAuth;
+
+  /// No description provided for @skydiveHintRtc.
+  ///
+  /// In zh, this message translates to:
+  /// **'实时通道连接失败，如使用代理，请检查 UDP 转发。'**
+  String get skydiveHintRtc;
+
+  /// No description provided for @skydiveActions.
+  ///
+  /// In zh, this message translates to:
+  /// **'最近操作 ({count})'**
+  String skydiveActions(int count);
+
+  /// No description provided for @skydiveClearActions.
+  ///
+  /// In zh, this message translates to:
+  /// **'清空操作记录'**
+  String get skydiveClearActions;
+
+  /// No description provided for @skydiveEdgeGlowHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'与手机操控共用，前台操作时显示'**
+  String get skydiveEdgeGlowHint;
+
+  /// No description provided for @skydivePointer.
+  ///
+  /// In zh, this message translates to:
+  /// **'操作指针'**
+  String get skydivePointer;
+
+  /// No description provided for @skydivePointerHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'在主屏上显示移动、点击和滑动轨迹'**
+  String get skydivePointerHint;
+
+  /// No description provided for @skydiveTranscript.
+  ///
+  /// In zh, this message translates to:
+  /// **'会话记录'**
+  String get skydiveTranscript;
+
+  /// No description provided for @skydiveHistory.
+  ///
+  /// In zh, this message translates to:
+  /// **'记录 · {count}'**
+  String skydiveHistory(int count);
+
   /// No description provided for @slimTitle.
   ///
   /// In zh, this message translates to:

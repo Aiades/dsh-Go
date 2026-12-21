@@ -44,7 +44,7 @@ typealias Listener = SkydiveWebRtcSession.Listener
  * Self-contained Skydive WebRTC session:
  * - Isolated PeerConnectionFactory (never shares flutter_webrtc's mFactory)
  * - Strict m=audio (Opus silence, zero mic/focus/BT) -> m=video (passthrough H.264) -> m=application (skydive_v1)
- * - 200ms static IDR keepalive and post-action force refresh
+ * - Request a fresh keyframe when capture stalls, without replaying older pixels
  */
 class SkydiveWebRtcSession(
     private val appContext: Context,
@@ -81,7 +81,7 @@ class SkydiveWebRtcSession(
     private val playoutLock = Any()
 
     private val packer = H264AnnexBPacker()
-    private val latestFrame = AtomicReference<PackedFrame?>(null)
+    @Volatile private var videoPaused = false
     private val lastEmitElapsedNs = AtomicLong(0L)
     private val lastTimestampNs = AtomicLong(0L)
     private val framesSubmitted = AtomicLong(0L)
@@ -280,21 +280,20 @@ class SkydiveWebRtcSession(
         awaitSetRemoteDescription(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
     }
 
-    fun submitH264Frame(annexB: ByteArray, isKeyFrame: Boolean, width: Int, height: Int, ptsUs: Long) {
-        if (closed.get()) return
-        val packed = packer.processFrame(annexB, isKeyFrame, width, height) ?: return
-        latestFrame.set(packed)
-        lastWidth.set(packed.width)
-        lastHeight.set(packed.height)
-
-        if (!connected.get()) return
-        emitPackedFrame(packed)
+    fun submitH264Frame(annexB: ByteArray, isKeyFrame: Boolean, width: Int, height: Int) {
+        synchronized(emitLock) {
+            if (closed.get() || videoPaused) return
+            val packed = packer.processFrame(annexB, isKeyFrame, width, height) ?: return
+            if (connected.get()) emitPackedFrame(packed)
+        }
     }
 
-    fun forceRefreshLatestFrame() {
-        if (closed.get() || !connected.get()) return
-        val frame = latestFrame.get() ?: packer.lastIdrFrame() ?: return
-        emitPackedFrame(frame)
+    fun setVideoPaused(paused: Boolean) = synchronized(emitLock) {
+        videoPaused = paused
+        if (paused) {
+            packer.requireNewIdr()
+            encoderFactory?.discardPendingFrames()
+        }
     }
 
     fun sendDataChannelText(json: String): Boolean = synchronized(dataChannelLock) {
@@ -525,7 +524,6 @@ class SkydiveWebRtcSession(
             pcFactory = factory
             factory = null
 
-            latestFrame.set(null)
             packer.reset()
         }
 
@@ -612,14 +610,14 @@ class SkydiveWebRtcSession(
 
     private fun onTransportConnected() {
         if (closed.get()) return
-        val becameConnected = connected.compareAndSet(false, true)
-        if (!becameConnected) return
-        startKeepalive()
-        // Trigger VideoStreamEncoder.initEncode with a full SPS+PPS+IDR frame as soon as connected.
-        val initial = packer.lastIdrFrame() ?: latestFrame.get()
-        if (initial != null) {
-            emitPackedFrame(initial)
+        synchronized(emitLock) {
+            if (closed.get() || connected.get()) return
+            // Deltas produced before the connection opened may have missing references.
+            packer.requireNewIdr()
+            connected.set(true)
         }
+        startKeepalive()
+        if (!videoPaused) listener.onKeyFrameRequested()
     }
 
     private fun startKeepalive() {
@@ -632,13 +630,9 @@ class SkydiveWebRtcSession(
             exec.scheduleAtFixedRate(
                 {
                     if (closed.get() || !connected.get()) return@scheduleAtFixedRate
-                    val lastEmit = lastEmitElapsedNs.get()
-                    val now = System.nanoTime()
-                    if (lastEmit == 0L || now - lastEmit >= KEEPALIVE_INTERVAL_NS) {
-                        val frame = packer.lastIdrFrame() ?: latestFrame.get()
-                        if (frame != null) {
-                            runCatching { emitPackedFrame(frame) }
-                        }
+                    // MediaCodec already repeats static frames. Never stamp an old frame as new.
+                    if (!videoPaused && System.nanoTime() - lastEmitElapsedNs.get() >= KEEPALIVE_INTERVAL_NS) {
+                        listener.onKeyFrameRequested()
                     }
                 },
                 KEEPALIVE_POLL_MS,
@@ -808,7 +802,7 @@ class SkydiveWebRtcSession(
         private const val DATA_CHANNEL_LABEL = "skydive_v1"
         private const val SDP_OP_TIMEOUT_MS = 10_000L
         private const val KEEPALIVE_INTERVAL_NS = 200_000_000L
-        private const val KEEPALIVE_POLL_MS = 50L
+        private const val KEEPALIVE_POLL_MS = 200L
         private const val FPS_WINDOW_NS = 1_000_000_000L
         private val LINK_LOCAL_IPV6_REGEX = Regex("(?i)(?:^|\\s)fe[89ab][0-9a-f]:")
 

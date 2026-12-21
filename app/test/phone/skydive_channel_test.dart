@@ -132,6 +132,7 @@ void main() {
           'stopSession' ||
           'setMicMuted' ||
           'setSpeakerMuted' ||
+          'setPointerEnabled' ||
           'clearAnnotations' ||
           'resolveConfirm' ||
           'sendAudioClear' ||
@@ -209,6 +210,7 @@ void main() {
         'voiceEnabled': true,
         'voicePlayback': false,
         'drawingEnabled': true,
+        'pointerEnabled': true,
         'overlayEnabled': false,
       });
 
@@ -230,6 +232,9 @@ void main() {
       expect(recorded.last.arguments, {'muted': true});
       expect(await channel.setSpeakerMuted(false), isTrue);
       expect(recorded.last.arguments, {'muted': false});
+      expect(await channel.setPointerEnabled(false), isTrue);
+      expect(recorded.last.method, 'setPointerEnabled');
+      expect(recorded.last.arguments, {'enabled': false});
       expect(await channel.clearAnnotations(), isTrue);
       expect(recorded.last.method, 'clearAnnotations');
       expect(await channel.resolveConfirm(commandId: 'cfm_1', approved: true), isTrue);
@@ -501,6 +506,25 @@ void main() {
       expect(reply?['text'], contains('已读完'));
     });
 
+    test('native send failures preserve the reason and a no-op handoff is not a successful move', () async {
+      const methods = MethodChannel('test/skydive/errors');
+      final channel = SkydiveChannel(methods: methods);
+      messenger.setMockMethodCallHandler(methods, (call) async => switch (call.method) {
+        'sendInstruction' => {'ok': false, 'errorMessage': '请先解锁'},
+        'handoffToMain' => {'ok': true, 'moved': false},
+        'stopSession' => {'ok': false},
+        _ => null,
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(methods, null));
+
+      await expectLater(
+        channel.sendInstruction('继续'),
+        throwsA(isA<SkydiveSendFailure>().having((e) => e.message, 'message', '请先解锁')),
+      );
+      expect(await channel.handoffToMain(), isFalse);
+      expect(await channel.stopSession(), isFalse);
+    });
+
     test('runSkydiveExperimentalOperatorTask gates on toggle/login and binds stopSession on cancel', () async {
       const skydiveMethods = MethodChannel('test/skydive/op');
       final skydiveCalls = <MethodCall>[];
@@ -515,6 +539,7 @@ void main() {
             'stopReason': 'computer_stop',
             'actionsExecuted': 2,
             'summary': '电池电量 91%',
+            'lastAction': '点击电池',
             'topPackage': 'com.android.settings',
           };
         }
@@ -564,10 +589,17 @@ void main() {
 
       // 2) Toggle on + signed in -> invokes runOnceTask and returns formatted handoff.
       await container.read(skydiveStateProvider.notifier).setUseAsExperimentalChannel(true);
+      await container.read(skydiveStateProvider.notifier).setCaptureMode(SkydiveCaptureMode.mainA11y);
       final handoff = await run(PhoneOperatorCancellation());
       expect(handoff, isNotNull);
       expect(handoff!['text'], contains('电池电量 91%'));
+      expect(handoff['text'], contains('最后动作：点击电池'));
+      expect(handoff['text'], contains('需核对结果'));
       expect(skydiveCalls.map((c) => c.method), ['runOnceTask']);
+      final args = skydiveCalls.single.arguments as Map;
+      expect(args['captureMode'], 'background_virtual');
+      final firstId = args['requestId'];
+      expect(firstId, isNotNull);
 
       // 3) Cancellation triggers stopSession.
       skydiveCalls.clear();
@@ -578,6 +610,10 @@ void main() {
       cancelToken.cancel();
       await Future<void>.delayed(Duration.zero);
       expect(skydiveCalls.map((c) => c.method), ['runOnceTask', 'stopSession']);
+      final secondId = (skydiveCalls.first.arguments as Map)['requestId'];
+      expect(secondId, isNotNull);
+      expect(secondId, isNot(firstId));
+      expect((skydiveCalls.last.arguments as Map)['requestId'], secondId);
       blockedTask.complete({
         'completed': false,
         'stopReason': 'cancelled',
@@ -714,6 +750,7 @@ void main() {
       final ctrl = container.read(skydiveStateProvider.notifier);
       await ctrl.ensureLoaded();
       expect(container.read(skydiveStateProvider).uiContext, isTrue);
+      expect(container.read(skydiveStateProvider).pointerEnabled, isTrue);
 
       await ctrl.setUseAsExperimentalChannel(true);
       await ctrl.setCaptureMode(SkydiveCaptureMode.mainPrivileged);
@@ -721,6 +758,7 @@ void main() {
       await ctrl.setReasoning(SkydiveReasoning.high);
       await ctrl.setAllowSettings(true);
       await ctrl.setUiContext(false);
+      expect(await ctrl.setPointerEnabled(false), isTrue);
 
       // Re-reading into a fresh container verifies SharedPreferences persistence.
       final container2 = ProviderContainer(
@@ -737,6 +775,7 @@ void main() {
       expect(loaded.reasoning, SkydiveReasoning.high);
       expect(loaded.allowSettings, isTrue);
       expect(loaded.uiContext, isFalse);
+      expect(loaded.pointerEnabled, isFalse);
 
       // Refreshing ready status subscribes to event stream.
       await ctrl.refreshStatus();
@@ -862,10 +901,55 @@ void main() {
       expect(container.read(skydiveStateProvider).speakerMuted, isTrue);
 
       // 4) Stopping resets activeVoiceEnabled cleanly while preserving user's voiceEnabled preference.
+      fakeChannel.stopSucceeds = false;
+      await ctrl.stopSession();
+      expect(container.read(skydiveStateProvider).sessionActive, isTrue);
+      expect(container.read(skydiveStateProvider).lastError, 'skydive_stop_failed');
+      fakeChannel.stopSucceeds = true;
       await ctrl.stopSession();
       final afterStop = container.read(skydiveStateProvider);
       expect(afterStop.activeVoiceEnabled, isFalse);
       expect(afterStop.voiceEnabled, isTrue);
+    });
+
+    test('live pointer changes only persist after native acceptance, independently of drawing and HUD', () async {
+      SharedPreferences.setMockInitialValues({'skydive_pointer_enabled_v1': false});
+      final fakeChannel = _CountingStartSkydiveChannel();
+      final auth = _DelayedAuthService(
+        Future.value(const SkydiveCredentials(accessToken: 'test', accountId: 'test', expiresAt: 9999999999)),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.ensureLoaded();
+      await ctrl.setDrawingEnabled(false);
+      await ctrl.setOverlayEnabled(false);
+      expect(await ctrl.startSession(prompt: '查看电量'), isTrue);
+      expect(fakeChannel.lastPointerEnabled, isFalse);
+
+      final prefs = await SharedPreferences.getInstance();
+      fakeChannel.pointerSucceeds = false;
+      expect(await ctrl.setPointerEnabled(true), isFalse);
+      expect(container.read(skydiveStateProvider).lastError, 'skydive_send_failed');
+      expect(container.read(skydiveStateProvider).pointerEnabled, isFalse);
+      expect(prefs.getBool('skydive_pointer_enabled_v1'), isFalse);
+
+      fakeChannel.pointerSucceeds = true;
+      expect(await ctrl.setPointerEnabled(true), isTrue);
+      final active = container.read(skydiveStateProvider);
+      expect(active.lastError, isNull);
+      expect(active.pointerEnabled, isTrue);
+      expect(active.drawingEnabled, isFalse);
+      expect(active.overlayEnabled, isFalse);
+      expect(prefs.getBool('skydive_pointer_enabled_v1'), isTrue);
+      expect(await ctrl.setPointerEnabled(false), isTrue);
+      expect(fakeChannel.pointerCalls, [true, true, false]);
+      expect(prefs.getBool('skydive_pointer_enabled_v1'), isFalse);
     });
 
     test('refreshStatus during startSession never clobbers optimistic active state', () async {
@@ -1104,10 +1188,18 @@ class _DelayedAuthService extends SkydiveAuthService {
 
 class _CountingStartSkydiveChannel extends SkydiveChannel {
   int startCount = 0;
+  bool stopSucceeds = true;
+
+  @override
+  Future<bool> stopSession() async => stopSucceeds;
+
   bool? lastVoiceEnabled;
   bool? lastVoicePlayback;
   bool? lastDrawingEnabled;
+  bool? lastPointerEnabled;
   bool? lastOverlayEnabled;
+  bool pointerSucceeds = true;
+  final List<bool> pointerCalls = [];
   int? lastMaxDurationSec;
   final List<bool> micMuteCalls = [];
   final List<bool> speakerMuteCalls = [];
@@ -1132,15 +1224,23 @@ class _CountingStartSkydiveChannel extends SkydiveChannel {
     bool voiceEnabled = false,
     bool voicePlayback = true,
     bool drawingEnabled = true,
+    bool pointerEnabled = true,
     bool overlayEnabled = true,
   }) async {
     startCount++;
     lastVoiceEnabled = voiceEnabled;
     lastVoicePlayback = voicePlayback;
     lastDrawingEnabled = drawingEnabled;
+    lastPointerEnabled = pointerEnabled;
     lastOverlayEnabled = overlayEnabled;
     lastMaxDurationSec = maxDurationSec;
     return const SkydiveStartResult(ok: true, sessionId: 'sd_once');
+  }
+
+  @override
+  Future<bool> setPointerEnabled(bool enabled) async {
+    pointerCalls.add(enabled);
+    return pointerSucceeds;
   }
 
   @override

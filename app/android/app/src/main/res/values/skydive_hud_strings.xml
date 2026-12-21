@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="skydive_hud_connecting">Connecting…</string>
+    <string name="skydive_hud_reconnecting">Reconnecting…</string>
+    <string name="skydive_hud_reconnect_attempt">Reconnecting %1$d/%2$d</string>
+    <string name="skydive_hud_paused">Safety pause</string>
+    <string name="skydive_hud_voice">Voice on</string>
+    <string name="skydive_hud_muted">Mic off</string>
+    <string name="skydive_hud_running">Skydive</string>
+    <string name="skydive_hud_waiting">Confirm</string>
+    <string name="skydive_hud_confirm">Allow Skydive to continue?</string>
+    <string name="skydive_hud_deny">Decline</string>
+    <string name="skydive_hud_allow">Allow</string>
+    <string name="skydive_hud_mute">Mute microphone</string>
+    <string name="skydive_hud_unmute">Unmute microphone</string>
+    <string name="skydive_hud_clear">Clear annotations (%1$d)</string>
+    <string name="skydive_hud_reply">Add instructions</string>
+    <string name="skydive_hud_draft">Give another instruction…</string>
+    <string name="skydive_hud_failed">Couldn’t send. Your draft is saved here.</string>
+    <string name="skydive_hud_drawing">Marking the screen</string>
+    <string name="skydive_hud_scrolling">Scrolling</string>
+    <string name="skydive_hud_opening">Opening app</string>
+    <string name="skydive_hud_gesture">Adjusting view</string>
+</resources>

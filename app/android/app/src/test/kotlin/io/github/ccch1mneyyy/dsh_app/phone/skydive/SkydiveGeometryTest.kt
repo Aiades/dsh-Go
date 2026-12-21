@@ -42,13 +42,16 @@ class SkydiveGeometryTest {
 
         // Move while not dragging updates cursor without touching screen.
         assertEquals(
-            listOf(ResolvedAction.NoOp),
+            listOf(ResolvedAction.Hover(120, 300)),
             planner.plan(SkydiveCommand.Move(SkydiveCoord.Absolute(120.0), SkydiveCoord.Absolute(300.0))),
         )
         assertEquals(listOf(ResolvedAction.Tap(120, 300)), planner.plan(SkydiveCommand.Click("left", null, null)))
 
         // Relative move clamps within [0, wireW-1] x [0, wireH-1].
-        planner.plan(SkydiveCommand.Move(SkydiveCoord.Relative(-500.0), SkydiveCoord.Relative(9000.0)))
+        assertEquals(
+            listOf(ResolvedAction.Hover(0, 1055)),
+            planner.plan(SkydiveCommand.Move(SkydiveCoord.Relative(-500.0), SkydiveCoord.Relative(9000.0))),
+        )
         assertEquals(listOf(ResolvedAction.Tap(0, 1055)), planner.plan(SkydiveCommand.Click(null, null, null)))
 
         planner.reset()

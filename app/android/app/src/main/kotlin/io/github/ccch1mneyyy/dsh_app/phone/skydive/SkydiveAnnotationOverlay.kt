@@ -2,26 +2,19 @@ package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RectF
-import android.graphics.Typeface
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.text.Layout
-import android.text.StaticLayout
-import android.text.TextPaint
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.OverlayMotion
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -31,6 +24,7 @@ import kotlin.math.min
  */
 internal class SkydiveAnnotationStore(
     val maxDrawings: Int = MAX_DRAWINGS,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     sealed class DrawableItem {
         abstract val id: String?
@@ -85,12 +79,17 @@ internal class SkydiveAnnotationStore(
             val normalized: Boolean,
             val accentColor: Int,
             val isPlatter: Boolean = false,
+            val start: Long,
+            val end: Long = start + readingTime(text),
         ) : DrawableItem()
     }
 
     data class PreviewLabel(
         val commandId: String,
         val text: String,
+        val start: Long,
+        val end: Long,
+        val color: Int? = null,
     )
 
     sealed class ApplyResult {
@@ -100,35 +99,54 @@ internal class SkydiveAnnotationStore(
 
     private val lock = Any()
     private val items = ArrayDeque<DrawableItem>()
-    private val previews = LinkedHashMap<String, PreviewLabel>()
+    private var cached: Pair<List<DrawableItem>, PreviewLabel?>? = null
+    private var preview: PreviewLabel? = null
+        set(value) {
+            field = value
+            // Keep the exact ink list across deltas so the renderer can skip geometry work.
+            cached = cached?.let { it.first to value }
+        }
 
     fun count(): Int = synchronized(lock) { items.size }
 
-    fun snapshot(): Pair<List<DrawableItem>, List<PreviewLabel>> = synchronized(lock) {
-        items.toList() to previews.values.toList()
+    fun snapshot(): Pair<List<DrawableItem>, PreviewLabel?> = synchronized(lock) {
+        cached ?: (items.toList() to preview).also { cached = it }
     }
 
     fun clearAll(): Boolean = synchronized(lock) {
-        val changed = items.isNotEmpty() || previews.isNotEmpty()
+        val changed = items.isNotEmpty() || preview != null
         items.clear()
-        previews.clear()
+        cached = null
+        preview = null
         changed
     }
 
-    fun setPreviewLabel(commandId: String, text: String) {
+    fun now() = clock()
+
+    fun expire(now: Long): Boolean = synchronized(lock) {
+        if ((preview?.end ?: Long.MAX_VALUE) <= now) preview = null
+        val removed = items.removeAll { it is DrawableItem.Label && it.end <= now }
+        if (removed) cached = null
+        removed
+    }
+
+    fun setPreviewLabel(commandId: String, text: String): Boolean {
         val bounded = text.trim().take(MAX_TEXT_CHARS)
-        if (bounded.isEmpty()) return
+        if (bounded.isEmpty()) return false
         synchronized(lock) {
-            if (previews.size >= 8 && !previews.containsKey(commandId)) {
-                val oldest = previews.keys.firstOrNull()
-                if (oldest != null) previews.remove(oldest)
-            }
-            previews[commandId] = PreviewLabel(commandId, bounded)
+            val prev = preview?.takeIf { it.commandId == commandId }
+            if (prev?.text == bounded) return false
+            val now = clock()
+            // A stream interrupted before the final command must also leave the screen.
+            preview = PreviewLabel(commandId, bounded, prev?.start ?: now, now + 7_000L)
+            return true
         }
     }
 
     fun removePreviewLabel(commandId: String): Boolean = synchronized(lock) {
-        previews.remove(commandId) != null
+        if (preview?.commandId != commandId) return false
+        preview = null
+        true
     }
 
     fun applyCommand(
@@ -142,9 +160,25 @@ internal class SkydiveAnnotationStore(
             return applyEraserLockFree(commandId, cmd, wireW, wireH)
         }
         return synchronized(lock) {
-            previews.remove(commandId)
+            if (cmd is SkydiveCommand.DrawLabel && !cmd.positioned) {
+                return finishCaption(commandId, cmd.text, cmd.style)
+            }
+            if (cmd is SkydiveCommand.DrawPlatter && !cmd.positioned && !cmd.text.isNullOrBlank()) {
+                return finishCaption(commandId, cmd.text, cmd.style)
+            }
+            if (cmd !is SkydiveCommand.ClearAnnotations) removePreviewLabel(commandId)
             applyLocked(cmd)
         }
+    }
+
+    private fun finishCaption(commandId: String, text: String, style: SkydiveCommandStyle): ApplyResult {
+        val caption = text.trim().take(MAX_TEXT_CHARS)
+        if (caption.isEmpty()) return ApplyResult.Error("malformed_drawing")
+        val now = clock()
+        val start = preview?.takeIf { it.commandId == commandId }?.start ?: now
+        val color = (style.color ?: style.stroke ?: style.fill)?.let { parseDrawingColor(it) }
+        preview = PreviewLabel(commandId, caption, start, now + readingTime(caption), color)
+        return ApplyResult.Ok(items.size, changed = true)
     }
 
     private fun applyEraserLockFree(
@@ -171,7 +205,7 @@ internal class SkydiveAnnotationStore(
         val rWire = if (rawRadius <= 1.0) rawRadius * min(safeW, safeH) else rawRadius
 
         val snapshotItems = synchronized(lock) {
-            previews.remove(commandId)
+            removePreviewLabel(commandId)
             items.toList()
         }
         if (snapshotItems.isEmpty()) {
@@ -213,6 +247,7 @@ internal class SkydiveAnnotationStore(
                     removed += 1
                 }
             }
+            if (removed > 0) cached = null
             ApplyResult.Ok(items.size, changed = removed > 0)
         }
     }
@@ -220,9 +255,7 @@ internal class SkydiveAnnotationStore(
     private fun applyLocked(cmd: SkydiveCommand): ApplyResult {
         return when (cmd) {
             SkydiveCommand.ClearAnnotations -> {
-                val had = items.isNotEmpty() || previews.isNotEmpty()
-                items.clear()
-                previews.clear()
+                val had = clearAll()
                 ApplyResult.Ok(count = 0, changed = had)
             }
             is SkydiveCommand.DrawRect -> {
@@ -375,6 +408,7 @@ internal class SkydiveAnnotationStore(
                             normalized = isNormalized(cmd.at),
                             accentColor = accent,
                             isPlatter = true,
+                            start = clock(),
                         ),
                     )
                 } else {
@@ -411,6 +445,7 @@ internal class SkydiveAnnotationStore(
                         text = text,
                         normalized = isNormalized(cmd.at),
                         accentColor = accent,
+                        start = clock(),
                     ),
                 )
                 ApplyResult.Ok(items.size, changed = true)
@@ -447,6 +482,7 @@ internal class SkydiveAnnotationStore(
                     text = text,
                     normalized = isNormalized(anchor),
                     accentColor = color,
+                    start = clock(),
                 ),
             )
             return ApplyResult.Ok(items.size, changed = true)
@@ -468,6 +504,10 @@ internal class SkydiveAnnotationStore(
     }
 
     private fun appendItem(item: DrawableItem) {
+        cached = null
+        if (item is DrawableItem.Label) {
+            items.removeAll { it is DrawableItem.Label && it.at == item.at }
+        }
         if (!item.id.isNullOrEmpty()) {
             items.removeAll { it.id == item.id }
         }
@@ -523,6 +563,8 @@ internal class SkydiveAnnotationStore(
     }
 
     companion object {
+        private fun readingTime(text: String) = 2_800L + min(text.length, 100) * 62L
+
         const val MAX_DRAWINGS = 128
         const val MAX_POINTS_PER_STROKE = SkydiveEvents.MAX_POINTS_PER_STROKE
         const val MAX_TEXT_CHARS = SkydiveEvents.MAX_TEXT_CHARS
@@ -650,34 +692,66 @@ internal class SkydiveAnnotationStore(
  */
 class SkydiveAnnotationOverlay(
     private val host: SkydiveOverlayHost,
+    private val onCountChanged: (Int) -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
     internal val store = SkydiveAnnotationStore()
 
     @Volatile private var wireW: Int = 480
     @Volatile private var wireH: Int = 1056
+    private var foreground = false
+    private var feedback: SkydiveScreenFeedback? = null
     private var attachedWm: WindowManager? = null
-    private var canvasView: AnnotationCanvasView? = null
+    @Volatile private var canvasView: AnnotationCanvasView? = null
 
     fun count(): Int = store.count()
 
-    fun attach(streamWidth: Int, streamHeight: Int) {
+    fun attach(streamWidth: Int, streamHeight: Int, foreground: Boolean) {
         if (streamWidth > 0) wireW = streamWidth
         if (streamHeight > 0) wireH = streamHeight
-        main.post { attachOnMain() }
+        main.post {
+            this.foreground = foreground
+            attachOnMain()
+        }
     }
 
     fun updateStreamSize(streamWidth: Int, streamHeight: Int) {
         if (streamWidth > 0) wireW = streamWidth
         if (streamHeight > 0) wireH = streamHeight
-        main.post { canvasView?.invalidate() }
+        canvasView?.postInvalidateOnAnimation()
+    }
+
+    fun previewStroke(update: SkydivePreviewUpdate) {
+        main.post { canvasView?.stroke?.append(update, wireW, wireH, store.now()) }
+    }
+
+    fun endStroke(id: String?, commit: Boolean = false) {
+        main.post {
+            val view = canvasView ?: return@post
+            if (view.stroke.clear(id) && commit) view.ink.settleNext = true
+        }
+    }
+
+    fun setStreaming(on: Boolean) {
+        main.post {
+            if (!on) canvasView?.stroke?.clear()
+            feedback?.setStreaming(on)
+        }
+    }
+
+    fun showPointer(action: ResolvedAction, width: Int, height: Int) {
+        main.post { feedback?.pointer?.show(action, width, height) }
+    }
+
+    fun clearPointer() {
+        main.post { feedback?.pointer?.clear() }
     }
 
     internal fun applyCommand(commandId: String, cmd: SkydiveCommand): SkydiveAnnotationStore.ApplyResult {
         val result = store.applyCommand(commandId, cmd, wireW, wireH)
         if (result is SkydiveAnnotationStore.ApplyResult.Ok && result.changed) {
             main.post {
-                if (canvasView == null && store.count() > 0) attachOnMain()
+                if (canvasView == null && (store.count() > 0 || store.snapshot().second != null)) attachOnMain()
                 canvasView?.invalidate()
             }
         }
@@ -685,20 +759,20 @@ class SkydiveAnnotationOverlay(
     }
 
     fun setPreviewLabel(commandId: String, text: String) {
-        store.setPreviewLabel(commandId, text)
-        main.post {
-            if (canvasView == null) attachOnMain()
-            canvasView?.invalidate()
+        if (!store.setPreviewLabel(commandId, text)) return
+        canvasView?.postInvalidateOnAnimation() ?: main.post {
+            if (canvasView == null && store.snapshot().second != null) attachOnMain()
         }
     }
 
     fun removePreviewLabel(commandId: String) {
         if (store.removePreviewLabel(commandId)) {
-            main.post { canvasView?.invalidate() }
+            canvasView?.postInvalidateOnAnimation()
         }
     }
 
     fun clearAll() {
+        endStroke(null)
         if (store.clearAll()) {
             main.post { canvasView?.invalidate() }
         }
@@ -715,7 +789,7 @@ class SkydiveAnnotationOverlay(
             return
         }
         for (target in host.resolveTargets()) {
-            val view = AnnotationCanvasView(target.windowContext, store) { wireW to wireH }
+            val view = AnnotationCanvasView(target.windowContext)
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -727,15 +801,22 @@ class SkydiveAnnotationOverlay(
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                // Android 12+ checks the opacity of the whole application window for pass-through.
+                if (Build.VERSION.SDK_INT >= 31 && type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
+                    val input = target.windowContext.getSystemService(Context.INPUT_SERVICE) as InputManager
+                    alpha = input.maximumObscuringOpacityForTouch
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
+            val layer = if (foreground) SkydiveScreenFeedback(view, target.windowManager) else null
             val added = runCatching {
-                target.windowManager.addView(view, params)
+                target.windowManager.addView(layer ?: view, params)
                 true
             }.getOrDefault(false)
             if (added) {
+                feedback = layer
                 attachedWm = target.windowManager
                 canvasView = view
                 return
@@ -744,7 +825,8 @@ class SkydiveAnnotationOverlay(
     }
 
     private fun detachOnMain() {
-        val view = canvasView
+        val view = feedback ?: canvasView
+        feedback = null
         val wm = attachedWm
         canvasView = null
         attachedWm = null
@@ -753,288 +835,75 @@ class SkydiveAnnotationOverlay(
         }
     }
 
-    private class AnnotationCanvasView(
-        context: Context,
-        private val store: SkydiveAnnotationStore,
-        private val wireSizeProvider: () -> Pair<Int, Int>,
-    ) : View(context) {
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
+    private inner class AnnotationCanvasView(context: Context) : View(context) {
+        private val callouts = SkydiveCallouts(context)
+        val stroke = SkydiveStrokePreview(this)
+        val ink = SkydiveInk(resources.displayMetrics.density)
+        private var sourceW = 0
+        private var sourceH = 0
+        private var wakeAt = Long.MAX_VALUE
+        private val wake = Runnable {
+            wakeAt = Long.MAX_VALUE
+            invalidate()
         }
-        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val pillFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = 0xEB17181D.toInt()
-        }
-        private val pillRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = 0x36FFFFFF
-        }
-        private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFFF4F5F8.toInt()
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        }
-        private val tmpRect = RectF()
-        private val tmpPath = Path()
 
-        private fun dpf(v: Float): Float =
-            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+        override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+            callouts.resize(width, height, insets)
+            invalidate()
+            return super.onApplyWindowInsets(insets)
+        }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            if (w != oldw || h != oldh) {
-                postInvalidate()
-            }
+            callouts.resize(w, h, rootWindowInsets)
+            ink.reset()
+            stroke.clear()
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(wake)
+            stroke.clear()
+            super.onDetachedFromWindow()
         }
 
         override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val vw = width.toFloat()
-            val vh = height.toFloat()
-            if (vw <= 0f || vh <= 0f) return
-            val (ww, wh) = wireSizeProvider()
-            val (items, previews) = store.snapshot()
-            if (items.isEmpty() && previews.isEmpty()) return
-
-            for (item in items) {
-                when (item) {
-                    is SkydiveAnnotationStore.DrawableItem.Rect -> drawRect(canvas, item, ww, wh, vw, vh)
-                    is SkydiveAnnotationStore.DrawableItem.Circle -> drawCircle(canvas, item, ww, wh, vw, vh)
-                    is SkydiveAnnotationStore.DrawableItem.Arc -> drawArc(canvas, item, ww, wh, vw, vh)
-                    is SkydiveAnnotationStore.DrawableItem.Polyline -> drawPolyline(canvas, item, ww, wh, vw, vh)
-                    is SkydiveAnnotationStore.DrawableItem.Label -> drawLabel(canvas, item, ww, wh, vw, vh)
-                }
+            val now = store.now()
+            val animate = OverlayMotion.on()
+            val ww = wireW
+            val wh = wireH
+            if (ww != sourceW || wh != sourceH) {
+                sourceW = ww
+                sourceH = wh
+                ink.reset()
             }
-            // Streaming `label_text` previews render cleanly stacked near the lower-middle safe zone.
-            var previewY = vh * 0.78f
-            for (pv in previews) {
-                val usedH = drawPillText(
-                    canvas = canvas,
-                    anchorX = vw * 0.5f,
-                    anchorY = previewY,
-                    text = pv.text,
-                    accentColor = 0xFF8FB0F7.toInt(),
-                    centeredX = true,
-                    vw = vw,
-                    vh = vh,
-                )
-                previewY -= usedH + dpf(8f)
+            val (items, preview) = store.snapshot()
+            var animating = ink.draw(canvas, items, ww, wh, width, height, now, animate)
+            if (stroke.draw(canvas, now, animate)) animating = true
+            var deadline = preview?.end ?: Long.MAX_VALUE
+            callouts.beginFrame()
+            if (preview != null && preview.end > now) {
+                if (callouts.preview(canvas, preview, now, animate)) animating = true
             }
-        }
-
-        private fun drawRect(
-            canvas: Canvas,
-            item: SkydiveAnnotationStore.DrawableItem.Rect,
-            ww: Int,
-            wh: Int,
-            vw: Float,
-            vh: Float,
-        ) {
-            val (ox, oy) = SkydiveAnnotationStore.mapToView(item.origin, item.normalizedOrigin, ww, wh, vw, vh)
-            val rw = if (item.normalizedSize) {
-                item.width.toFloat() * vw
-            } else {
-                item.width.toFloat() * (if (ww > 0) vw / ww else 1f)
+            for (i in items.indices.reversed()) {
+                val label = items[i] as? SkydiveAnnotationStore.DrawableItem.Label ?: continue
+                deadline = min(deadline, label.end)
+                if (label.end <= now) continue
+                val x = label.at.x.toFloat() * width / (if (label.normalized) 1 else ww)
+                val y = label.at.y.toFloat() * height / (if (label.normalized) 1 else wh)
+                if (callouts.label(canvas, label, x, y, now, animate)) animating = true
             }
-            val rh = if (item.normalizedSize) {
-                item.height.toFloat() * vh
-            } else {
-                item.height.toFloat() * (if (wh > 0) vh / wh else 1f)
+            if (deadline <= now) {
+                if (store.expire(now)) onCountChanged(store.count())
+                animating = true
             }
-            tmpRect.set(ox, oy, ox + rw, oy + rh)
-            val radius = dpf(10f)
-            item.fillColor?.takeIf { Color.alpha(it) > 0 }?.let { fc ->
-                fillPaint.color = fc
-                canvas.drawRoundRect(tmpRect, radius, radius, fillPaint)
+            // Sleep between the entry and exit transitions, even on high-refresh screens.
+            val next = if (animating || deadline == Long.MAX_VALUE) Long.MAX_VALUE
+                else if (animate) deadline - OverlayMotion.RESIZE_MS else deadline
+            if (next != wakeAt) {
+                removeCallbacks(wake)
+                wakeAt = next
+                if (next != Long.MAX_VALUE) postDelayed(wake, next - now)
             }
-            item.strokeColor?.takeIf { Color.alpha(it) > 0 }?.let { sc ->
-                val sw = dpf(item.strokeWidth.coerceIn(1.5f, 10f))
-                glowPaint.color = SkydiveAnnotationStore.withAlpha(sc, 0x45)
-                glowPaint.strokeWidth = sw * 2.4f
-                canvas.drawRoundRect(tmpRect, radius, radius, glowPaint)
-                strokePaint.color = sc
-                strokePaint.strokeWidth = sw
-                canvas.drawRoundRect(tmpRect, radius, radius, strokePaint)
-            }
-        }
-
-        private fun drawCircle(
-            canvas: Canvas,
-            item: SkydiveAnnotationStore.DrawableItem.Circle,
-            ww: Int,
-            wh: Int,
-            vw: Float,
-            vh: Float,
-        ) {
-            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalizedCenter, ww, wh, vw, vh)
-            val r = SkydiveAnnotationStore.mapRadiusToView(
-                radius = item.radius,
-                normalizedRadius = item.normalizedRadius,
-                wireW = ww,
-                wireH = wh,
-                viewW = vw,
-                viewH = vh,
-            ).coerceAtLeast(dpf(6f))
-            item.fillColor?.takeIf { Color.alpha(it) > 0 }?.let { fc ->
-                fillPaint.color = fc
-                canvas.drawCircle(cx, cy, r, fillPaint)
-            }
-            item.strokeColor?.takeIf { Color.alpha(it) > 0 }?.let { sc ->
-                val sw = dpf(item.strokeWidth.coerceIn(1.5f, 10f))
-                glowPaint.color = SkydiveAnnotationStore.withAlpha(sc, 0x45)
-                glowPaint.strokeWidth = sw * 2.4f
-                canvas.drawCircle(cx, cy, r, glowPaint)
-                strokePaint.color = sc
-                strokePaint.strokeWidth = sw
-                canvas.drawCircle(cx, cy, r, strokePaint)
-            }
-        }
-
-        private fun drawArc(
-            canvas: Canvas,
-            item: SkydiveAnnotationStore.DrawableItem.Arc,
-            ww: Int,
-            wh: Int,
-            vw: Float,
-            vh: Float,
-        ) {
-            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalizedCenter, ww, wh, vw, vh)
-            val r = SkydiveAnnotationStore.mapRadiusToView(
-                radius = item.radius,
-                normalizedRadius = item.normalizedRadius,
-                wireW = ww,
-                wireH = wh,
-                viewW = vw,
-                viewH = vh,
-            ).coerceAtLeast(dpf(6f))
-            tmpRect.set(cx - r, cy - r, cx + r, cy + r)
-            val sw = dpf(item.strokeWidth.coerceIn(1.5f, 10f))
-            glowPaint.color = SkydiveAnnotationStore.withAlpha(item.strokeColor, 0x45)
-            glowPaint.strokeWidth = sw * 2.4f
-            canvas.drawArc(tmpRect, item.startDegrees, item.sweepDegrees, false, glowPaint)
-            strokePaint.color = item.strokeColor
-            strokePaint.strokeWidth = sw
-            canvas.drawArc(tmpRect, item.startDegrees, item.sweepDegrees, false, strokePaint)
-        }
-
-        private fun drawPolyline(
-            canvas: Canvas,
-            item: SkydiveAnnotationStore.DrawableItem.Polyline,
-            ww: Int,
-            wh: Int,
-            vw: Float,
-            vh: Float,
-        ) {
-            if (item.points.isEmpty()) return
-            val sw = dpf(item.strokeWidth.coerceIn(1.5f, 12f))
-            if (item.points.size == 1) {
-                val (x, y) = SkydiveAnnotationStore.mapToView(item.points[0], item.normalized, ww, wh, vw, vh)
-                fillPaint.color = item.color
-                canvas.drawCircle(x, y, max(sw * 0.7f, dpf(3f)), fillPaint)
-                return
-            }
-            tmpPath.reset()
-            val (x0, y0) = SkydiveAnnotationStore.mapToView(item.points[0], item.normalized, ww, wh, vw, vh)
-            tmpPath.moveTo(x0, y0)
-            var prevX = x0
-            var prevY = y0
-            for (i in 1 until item.points.size) {
-                val (xi, yi) = SkydiveAnnotationStore.mapToView(item.points[i], item.normalized, ww, wh, vw, vh)
-                if (i == item.points.lastIndex) {
-                    tmpPath.lineTo(xi, yi)
-                } else {
-                    val midX = (prevX + xi) * 0.5f
-                    val midY = (prevY + yi) * 0.5f
-                    tmpPath.quadTo(prevX, prevY, midX, midY)
-                }
-                prevX = xi
-                prevY = yi
-            }
-            glowPaint.color = SkydiveAnnotationStore.withAlpha(item.color, 0x45)
-            glowPaint.strokeWidth = sw * 2.2f
-            canvas.drawPath(tmpPath, glowPaint)
-            strokePaint.color = item.color
-            strokePaint.strokeWidth = sw
-            canvas.drawPath(tmpPath, strokePaint)
-        }
-
-        private fun drawLabel(
-            canvas: Canvas,
-            item: SkydiveAnnotationStore.DrawableItem.Label,
-            ww: Int,
-            wh: Int,
-            vw: Float,
-            vh: Float,
-        ) {
-            val (ax, ay) = SkydiveAnnotationStore.mapToView(item.at, item.normalized, ww, wh, vw, vh)
-            drawPillText(
-                canvas = canvas,
-                anchorX = ax,
-                anchorY = ay,
-                text = item.text,
-                accentColor = item.accentColor,
-                centeredX = false,
-                vw = vw,
-                vh = vh,
-            )
-        }
-
-        private fun drawPillText(
-            canvas: Canvas,
-            anchorX: Float,
-            anchorY: Float,
-            text: String,
-            accentColor: Int,
-            centeredX: Boolean,
-            vw: Float,
-            vh: Float,
-        ): Float {
-            textPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
-            val padH = dpf(12f)
-            val padV = dpf(8f)
-            val dotGap = dpf(8f)
-            val dotR = dpf(3.5f)
-            val marginH = dpf(12f)
-            val marginTop = dpf(48f)
-            val marginBottom = dpf(48f)
-            val maxTextW = (vw - marginH * 2f - padH * 2f - dotR * 2f - dotGap).coerceAtLeast(dpf(120f)).toInt()
-            val measured = min(maxTextW.toFloat(), textPaint.measureText(text)).coerceAtLeast(dpf(24f)).toInt()
-
-            val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, measured)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(dpf(2f), 1f)
-                .setMaxLines(4)
-                .build()
-
-            val pillW = layout.width + padH * 2f + dotR * 2f + dotGap
-            val pillH = layout.height + padV * 2f
-            val rawLeft = if (centeredX) anchorX - pillW * 0.5f else anchorX
-            val left = rawLeft.coerceIn(marginH, (vw - marginH - pillW).coerceAtLeast(marginH))
-            val top = anchorY.coerceIn(marginTop, (vh - marginBottom - pillH).coerceAtLeast(marginTop))
-
-            tmpRect.set(left, top, left + pillW, top + pillH)
-            val radius = dpf(16f)
-            canvas.drawRoundRect(tmpRect, radius, radius, pillFillPaint)
-            pillRimPaint.strokeWidth = dpf(1f)
-            canvas.drawRoundRect(tmpRect, radius, radius, pillRimPaint)
-
-            fillPaint.color = accentColor
-            canvas.drawCircle(left + padH + dotR, top + pillH * 0.5f, dotR, fillPaint)
-
-            val save = canvas.save()
-            canvas.translate(left + padH + dotR * 2f + dotGap, top + padV)
-            layout.draw(canvas)
-            canvas.restoreToCount(save)
-            return pillH
+            if (animating) postInvalidateOnAnimation()
         }
     }
 }

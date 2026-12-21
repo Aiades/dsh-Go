@@ -326,6 +326,34 @@ class SkydiveProtocolTest {
         )
     }
 
+    @Test fun structuredPreviewsNeverBecomeRawSubtitlesOrEchoTypedInput() {
+        val ink = mapOf("type" to "computer.ink", "tool" to "pen", "points" to listOf(listOf(5, 6)))
+        val label = mapOf("type" to "computer.label", "text" to "正在查看电量")
+        val previews = listOf(
+            ink, Json.write(ink), label, Json.write(label),
+            mapOf("type" to "computer.text", "text" to "private input"),
+            mapOf("type" to "computer.ink", "ink" to mapOf("tool" to "text1", "text" to "点这里")),
+            """{"type":"computer.ink","tool":""", listOf(1, 2),
+        )
+        val raw = Json.write(mapOf(
+            "type" to "computer.commands",
+            "updates" to previews.mapIndexed { i, payload ->
+                mapOf("op" to "begin", "id" to i.toString(), "preview" to payload)
+            },
+        ))
+        val event = SkydiveEvents.parseServerEvent(raw) as SkydiveServerEvent.ComputerCommands
+        assertTrue(event.updates.isEmpty())
+        val updates = event.previewUpdates
+        assertEquals(listOf("正在查看电量", "正在查看电量", "点这里"), updates.mapNotNull { it.preview })
+        for (update in updates.take(2)) {
+            assertEquals("computer.ink", update.commandType)
+            assertEquals(listOf(SkydivePoint(5.0, 6.0)), update.appendPoints)
+        }
+        assertNull(SkydiveDisplayText.visible(Json.write(ink)))
+        assertEquals("已找到", SkydiveDisplayText.visible("已找到 \u2764\uFE0F"))
+        assertEquals("18%", SkydiveDisplayText.visible("18%"))
+    }
+
     @Test fun parseDrawingAndInteractiveCommandsWithAllPointFormatsAndPreviewSeparation() {
         val raw = """
             {
@@ -343,6 +371,8 @@ class SkydiveProtocolTest {
                 {"op": "ready", "id": "d_line", "command": {"type": "line", "from": "10,20", "to": "90,120"}},
                 {"op": "ready", "id": "d_poly", "command": {"type": "polyline", "points": [[1, 2], {"x": 3, "y": 4}, "5,6"]}},
                 {"op": "ready", "id": "d_platter", "command": {"type": "platter", "at": [0.3, 0.4], "size": {"w": 120, "h": 44}, "text": "点这里"}},
+                {"op": "ready", "id": "caption", "command": {"type":"computer.label", "text":"已打开设置"}},
+                {"op": "ready", "id": "subtitle", "command": {"type":"computer.platter", "text":"打开中"}},
                 {"op": "ready", "id": "d_label", "command": {"type": "computer.label", "at": "240,500", "text": "开关在这里"}},
                 {"op": "ready", "id": "d_ink", "command": {"type": "computer.ink", "tool": "pen2", "gesture": "stroke", "color": "orange", "size": 6, "points": ["10,20", "30,40"]}},
                 {"op": "ready", "id": "d_ink_text", "command": {"type": "ink", "tool": "text1", "points": ["0.5,0.25"], "text": "高亮备注"}},
@@ -373,7 +403,7 @@ class SkydiveProtocolTest {
         assertEquals("cancelled", ev.previewUpdates[3].op)
         assertEquals("pv_confirm", ev.previewUpdates[3].commandId)
 
-        assertEquals(17, ev.updates.size)
+        assertEquals(19, ev.updates.size)
         assertFalse(ev.updates.any { it.commandId.startsWith("pv_") })
 
         val byId = ev.updates.associateBy({ it.commandId }, { it.command })
@@ -412,6 +442,9 @@ class SkydiveProtocolTest {
         val label = byId["d_label"] as SkydiveCommand.DrawLabel
         assertEquals(SkydivePoint(240.0, 500.0), label.at)
         assertEquals("开关在这里", label.text)
+        assertTrue(label.positioned)
+        assertFalse((byId["caption"] as SkydiveCommand.DrawLabel).positioned)
+        assertFalse((byId["subtitle"] as SkydiveCommand.DrawPlatter).positioned)
 
         val ink = byId["d_ink"] as SkydiveCommand.DrawInk
         assertEquals("pen2", ink.tool)

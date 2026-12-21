@@ -19,6 +19,8 @@ import android.os.SystemClock
 import android.view.Display
 import android.view.WindowManager
 import io.github.ccch1mneyyy.dsh_app.BuildConfig
+import io.github.ccch1mneyyy.dsh_app.R
+import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
 import io.github.ccch1mneyyy.dsh_app.phone.PhonePolicies
 import io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundControl
@@ -77,6 +79,8 @@ class SkydiveController(
         val voicePlayback: Boolean = true,
         val drawingEnabled: Boolean = true,
         val overlayEnabled: Boolean = true,
+        val pointerEnabled: Boolean = true,
+        val taskCancellation: AtomicBoolean? = null,
     ) {
         override fun toString(): String =
             "StartParams(captureMode=$captureMode, speed=$speed, model=$model, reasoning=$reasoning, once=$once, maxDurationSec=$maxDurationSec, initialPackage=$initialPackage, allowSettings=$allowSettings, uiContext=$uiContext, voiceEnabled=$voiceEnabled, voicePlayback=$voicePlayback, drawingEnabled=$drawingEnabled, overlayEnabled=$overlayEnabled)"
@@ -87,6 +91,7 @@ class SkydiveController(
         val stopReason: String,
         val actionsExecuted: Int,
         val summary: String,
+        val lastAction: String?,
         val topPackage: String?,
         val errorCode: String?,
         val errorMessage: String?,
@@ -115,6 +120,8 @@ class SkydiveController(
         val reconnectBackoff = ReconnectBackoff()
         val bitrateController = AdaptiveBitrateController()
         @Volatile var appliedBitrateBps: Int = DEFAULT_BITRATE
+        val foregroundFeedback = !params.once && params.captureMode != MODE_BACKGROUND_VIRTUAL
+        @Volatile var pointerEnabled = foregroundFeedback && params.pointerEnabled
         @Volatile var currentStreamW: Int = streamW
         @Volatile var currentStreamH: Int = streamH
         val telemetryTicks = AtomicLong(0)
@@ -130,8 +137,10 @@ class SkydiveController(
         @Volatile var safetyReason: String? = null
         @Volatile var lastActionSummary: String? = null
         @Volatile var cachedConfigFrame: ByteArray? = null
-        @Volatile var cachedIdrFrame: ByteArray? = null
-        @Volatile var cachedIdrPtsUs: Long = 0L
+        val lastIdrRequestMs = AtomicLong(-1L)
+        @Volatile var readyGeneration = 0L
+        @Volatile var readyTimeout: ScheduledFuture<*>? = null
+        val taskReport = SkydiveTaskReport()
         @Volatile var usesProjection: Boolean = false
         @Volatile var micMuted: Boolean = false
         @Volatile var speakerMuted: Boolean = if (params.voiceEnabled) !params.voicePlayback else true
@@ -147,7 +156,6 @@ class SkydiveController(
 
     private val a11yExecutor = SkydiveA11yExecutor(appContext)
     private val overlayHost = SkydiveOverlayHost(appContext)
-    private val annotationOverlay = SkydiveAnnotationOverlay(overlayHost)
     private val hudOverlay = SkydiveHudOverlay(
         host = overlayHost,
         callbacks = object : SkydiveHudOverlay.Callbacks {
@@ -160,9 +168,10 @@ class SkydiveController(
                 }
             }
 
-            override fun onSendText(text: String) {
+            override fun onSendText(text: String, onResult: (Boolean) -> Unit) {
+                val owner = active
                 asyncExecutor.execute {
-                    sendInstruction(text)
+                    onResult(owner != null && active === owner && sendInstruction(text)["ok"] == true)
                 }
             }
 
@@ -185,6 +194,10 @@ class SkydiveController(
             }
         },
     )
+    private val annotationOverlay = SkydiveAnnotationOverlay(overlayHost) { count ->
+        hudOverlay.updateDrawingCount(count)
+        emitDrawingState(count)
+    }
     private val commandExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "dsh-skydive-cmd").apply { isDaemon = true }
     }
@@ -451,6 +464,7 @@ class SkydiveController(
         )
 
         synchronized(sessionLock) {
+            if (params.taskCancellation?.get() == true) return startFailure("cancelled", "任务已取消") to null
             if (active != null) {
                 return startFailure("already_active", "已有正在运行的 Skydive 会话，请先停止") to null
             }
@@ -477,10 +491,10 @@ class SkydiveController(
                 MODE_MAIN_A11Y -> setupMainA11y(session, initPkg)
             }
 
-            // Establish WebRTC + /realtime/sd handshake.
+            if (session.stopping.get()) throw SessionStartException("cancelled", "已停止")
             emitPhase(session, PHASE_CONNECTING)
-            if (params.drawingEnabled) {
-                annotationOverlay.attach(session.streamW, session.streamH)
+            if (params.drawingEnabled || session.foregroundFeedback) {
+                annotationOverlay.attach(session.streamW, session.streamH, session.foregroundFeedback)
             }
             if (params.overlayEnabled && !params.once) {
                 hudOverlay.show(
@@ -490,6 +504,7 @@ class SkydiveController(
                 )
             }
             val (handshake, _) = connectWebRtcTransport(session)
+            if (session.stopping.get()) throw SessionStartException("cancelled", "已停止")
             emitVoiceState(session)
 
             startTelemetryAndWatchdog(session)
@@ -536,7 +551,7 @@ class SkydiveController(
                 "completed" to false,
                 "stopReason" to errCode,
                 "actionsExecuted" to 0,
-                "summary" to errMsg,
+                "summary" to "",
                 "topPackage" to null,
                 "errorCode" to errCode,
                 "errorMessage" to errMsg,
@@ -557,7 +572,8 @@ class SkydiveController(
             completed = false,
             stopReason = "stopped",
             actionsExecuted = session.actionsExecuted.get(),
-            summary = session.lastActionSummary ?: "会话已结束",
+            summary = session.taskReport.text.orEmpty(),
+            lastAction = session.lastActionSummary,
             topPackage = session.topPackage,
             errorCode = null,
             errorMessage = null,
@@ -567,6 +583,7 @@ class SkydiveController(
             "stopReason" to summary.stopReason,
             "actionsExecuted" to summary.actionsExecuted,
             "summary" to summary.summary,
+            "lastAction" to summary.lastAction,
             "topPackage" to summary.topPackage,
             "errorCode" to summary.errorCode,
             "errorMessage" to summary.errorMessage,
@@ -582,21 +599,17 @@ class SkydiveController(
         if (session == null || session.stopping.get()) {
             return mapOf("ok" to false, "errorCode" to "not_active", "errorMessage" to "当前没有运行中的 Skydive 会话")
         }
-        val webrtc = session.transport.currentActive()?.first
+        val webrtc = session.transport.currentActive()?.takeIf { it.second == session.readyGeneration }?.first
             ?: return mapOf("ok" to false, "errorCode" to "not_connected", "errorMessage" to "WebRTC 尚未连接")
 
         // If previously paused by safety, allow resume only when the environment is safe again.
-        if (session.safetyPaused) {
+        val resuming = session.safetyPaused
+        if (resuming) {
             val (locked, topPkg) = sampleEnvironment(session)
             val verdict = session.safetyGuard.checkEnvironment(locked, topPkg, session.params.allowSettings)
             if (verdict is SkydiveSafetyGuard.Verdict.Block) {
                 return mapOf("ok" to false, "errorCode" to verdict.rule, "errorMessage" to verdict.reason)
             }
-            session.safetyPaused = false
-            session.safetyRule = null
-            session.safetyReason = null
-            session.safetyGuard.resetFrameMonitor()
-            emitPhase(session, PHASE_STREAMING)
         }
 
         val payload = SkydiveEvents.buildInputTextAppend(trimmed)
@@ -604,8 +617,15 @@ class SkydiveController(
         if (!sent) {
             return mapOf("ok" to false, "errorCode" to "datachannel_unavailable", "errorMessage" to "DataChannel 尚未就绪")
         }
-        requestKeyFrame(session)
-        webrtc.forceRefreshLatestFrame()
+        if (resuming && !session.stopping.get()) {
+            session.safetyRule = null
+            session.safetyReason = null
+            session.safetyGuard.resetFrameMonitor()
+            webrtc.setVideoPaused(false)
+            session.safetyPaused = false
+            emitPhase(session, PHASE_STREAMING)
+        }
+        asyncExecutor.execute { requestKeyFrame(session) }
         return mapOf("ok" to true, "errorCode" to null, "errorMessage" to null)
     }
 
@@ -725,6 +745,16 @@ class SkydiveController(
         )
     }
 
+    fun setPointerEnabled(enabled: Boolean): Boolean {
+        val session = active ?: return false
+        if (session.stopping.get()) return false
+        if (session.foregroundFeedback) {
+            session.pointerEnabled = enabled
+            if (!enabled) annotationOverlay.clearPointer()
+        }
+        return true
+    }
+
     fun clearAnnotations(): Map<String, Any?> {
         val session = active
         if (session == null || session.stopping.get()) {
@@ -733,6 +763,14 @@ class SkydiveController(
         onClearAnnotationsHook(session)
         session.transport.currentActive()?.first?.sendDataChannelText(SkydiveEvents.buildAnnotationsClear())
         return mapOf("ok" to true, "count" to 0, "errorCode" to null, "errorMessage" to null)
+    }
+
+    fun cancelTask(cancelled: AtomicBoolean) {
+        val session = synchronized(sessionLock) {
+            cancelled.set(true)
+            active?.takeIf { it.params.taskCancellation === cancelled }
+        } ?: return
+        teardownSession(session, false, "cancelled", "cancelled", "任务已取消")
     }
 
     fun stopSession(reason: String = "user_stopped"): Map<String, Any?> {
@@ -757,9 +795,13 @@ class SkydiveController(
 
     private fun setupBackgroundVirtual(session: ActiveSession, initialPkg: String?) {
         val bg = BackgroundControl.get(appContext)
-        val borrow = bg.borrowForSkydive(allowSharedChannel = true)
+        val borrow = bg.borrowForSkydive(mayStart = { !session.stopping.get() }, allowSharedChannel = true)
             ?: throw SessionStartException("privileged_unavailable", "特权后台通道未就绪（请先在「不打扰模式」连接 Shizuku/ADB/Root）")
         session.borrowRef.set(borrow)
+        if (session.stopping.get()) {
+            session.borrowRef.getAndSet(null)?.let { bg.releaseSkydiveBorrow(it) }
+            throw SessionStartException("cancelled", "已停止")
+        }
 
         val baseDpi = appContext.resources.configuration.densityDpi.coerceAtLeast(160)
         val scaledDpi = (baseDpi * minOf(session.streamW, session.streamH) /
@@ -796,9 +838,13 @@ class SkydiveController(
 
     private fun setupMainPrivileged(session: ActiveSession, initialPkg: String?) {
         val bg = BackgroundControl.get(appContext)
-        val borrow = bg.borrowForSkydive(allowSharedChannel = true)
+        val borrow = bg.borrowForSkydive(mayStart = { !session.stopping.get() }, allowSharedChannel = true)
             ?: throw SessionStartException("privileged_unavailable", "特权通道未就绪（请先在「不打扰模式」连接 Shizuku/ADB/Root）")
         session.borrowRef.set(borrow)
+        if (session.stopping.get()) {
+            session.borrowRef.getAndSet(null)?.let { bg.releaseSkydiveBorrow(it) }
+            throw SessionStartException("cancelled", "已停止")
+        }
 
         val reply = borrow.channel.execute(Bundle().apply {
             putString(Proto.OP, Proto.OP_SKYDIVE_START)
@@ -856,8 +902,8 @@ class SkydiveController(
             height = session.streamH,
             fps = DEFAULT_FPS,
             bitrate = DEFAULT_BITRATE,
-            sink = { bytes, isKey, isConfig, ptsUs, w, h ->
-                onIncomingVideoFrame(session, bytes, isKey, isConfig, ptsUs, w, h)
+            sink = { bytes, isKey, isConfig, _, w, h ->
+                onIncomingVideoFrame(session, bytes, isKey, isConfig, w, h)
             },
             onStopped = { reason ->
                 if (!session.stopping.get()) {
@@ -897,6 +943,10 @@ class SkydiveController(
     ) {
         val (sock, input) = openStreamSocket(socketName, tcpPort, token)
         session.socketRef.set(sock)
+        if (session.stopping.get()) {
+            session.socketRef.getAndSet(null)?.close()
+            throw SessionStartException("cancelled", "已停止")
+        }
         val thread = Thread({
             val buffered = BufferedInputStream(input, 65536)
             val header = ByteArray(16)
@@ -909,14 +959,6 @@ class SkydiveController(
                         throw IOException("invalid frame magic")
                     }
                     val flags = ((header[2].toInt() and 0xFF) shl 8) or (header[3].toInt() and 0xFF)
-                    val ptsUs = ((header[4].toLong() and 0xFF) shl 56) or
-                        ((header[5].toLong() and 0xFF) shl 48) or
-                        ((header[6].toLong() and 0xFF) shl 40) or
-                        ((header[7].toLong() and 0xFF) shl 32) or
-                        ((header[8].toLong() and 0xFF) shl 24) or
-                        ((header[9].toLong() and 0xFF) shl 16) or
-                        ((header[10].toLong() and 0xFF) shl 8) or
-                        (header[11].toLong() and 0xFF)
                     val len = ((header[12].toInt() and 0xFF) shl 24) or
                         ((header[13].toInt() and 0xFF) shl 16) or
                         ((header[14].toInt() and 0xFF) shl 8) or
@@ -928,7 +970,7 @@ class SkydiveController(
                     readFully(buffered, payload, len)
                     val isKey = (flags and SkydiveStreamSession.FRAME_FLAG_KEYFRAME) != 0
                     val isConfig = (flags and SkydiveStreamSession.FRAME_FLAG_CONFIG) != 0
-                    onIncomingVideoFrame(session, payload, isKey, isConfig, ptsUs, session.streamW, session.streamH)
+                    onIncomingVideoFrame(session, payload, isKey, isConfig, session.streamW, session.streamH)
                 }
             } catch (_: Throwable) {
                 if (!session.stopping.get()) {
@@ -993,11 +1035,10 @@ class SkydiveController(
         bytes: ByteArray,
         isKeyFrame: Boolean,
         isConfig: Boolean,
-        ptsUs: Long,
         width: Int,
         height: Int,
     ) {
-        if (session.stopping.get()) return
+        if (session.stopping.get() || session.safetyPaused) return
         if (width > 0 && height > 0 && (width != session.currentStreamW || height != session.currentStreamH)) {
             session.currentStreamW = width
             session.currentStreamH = height
@@ -1007,17 +1048,16 @@ class SkydiveController(
         }
         if (isConfig) session.cachedConfigFrame = bytes
         if (isKeyFrame && !isConfig) {
-            session.cachedIdrFrame = bytes
-            session.cachedIdrPtsUs = ptsUs
             // Check black-frame / FLAG_SECURE suspect only after streaming is active.
             if (session.phase == PHASE_STREAMING && !session.safetyPaused) {
                 val verdict = session.safetyGuard.recordIdrFrame(bytes.size, session.topPackage)
                 if (verdict is SkydiveSafetyGuard.Verdict.Block) {
                     handleSafetyBlock(session, verdict)
+                    return
                 }
             }
         }
-        session.transport.currentActive()?.first?.submitH264Frame(bytes, isKeyFrame, width, height, ptsUs)
+        session.transport.currentActive()?.first?.submitH264Frame(bytes, isKeyFrame, width, height)
     }
 
     // ---- WebRTC & DataChannel event loop -----------------------------------
@@ -1029,7 +1069,7 @@ class SkydiveController(
             platform = "macos",
             reasoningEffort = normalizeReasoning(params.reasoning),
             model = resolvedModel,
-            enableDrawing = params.drawingEnabled,
+            enableDrawing = params.drawingEnabled || params.once,
             enablePreviews = true,
             enableExtensions = !params.once,
         )
@@ -1061,16 +1101,10 @@ class SkydiveController(
             }
             session.sessionId = handshake.sessionId
 
-            // Flush any cached SPS/PPS + IDR captured during setup right before remote answer.
-            val streamW = session.currentStreamW
-            val streamH = session.currentStreamH
+            // Keep codec parameters across reconnects, but only show newly captured content.
             session.cachedConfigFrame?.let { cfg ->
-                webrtc.submitH264Frame(cfg, isKeyFrame = false, width = streamW, height = streamH, ptsUs = 0L)
+                webrtc.submitH264Frame(cfg, false, session.currentStreamW, session.currentStreamH)
             }
-            session.cachedIdrFrame?.let { idr ->
-                webrtc.submitH264Frame(idr, isKeyFrame = true, width = streamW, height = streamH, ptsUs = session.cachedIdrPtsUs)
-            }
-
             when (val published = session.transport.publishInFlight(webrtc, transportGen)) {
                 SkydiveTransportCoordinator.PublishResult.Stopped -> {
                     throw IllegalStateException("session_stopped")
@@ -1079,8 +1113,16 @@ class SkydiveController(
                     published.previousActive?.let { prev -> runCatching { prev.close() } }
                 }
             }
+            if (session.safetyPaused) webrtc.setVideoPaused(true)
             webrtc.applyAnswerSdp(handshake.answerSdp)
-            requestKeyFrame(session)
+            // SDP success does not guarantee the business stream will ever open.
+            if (session.readyGeneration != transportGen && session.transport.isCurrent(webrtc, transportGen)) {
+                session.readyTimeout = scheduler.schedule({
+                    if (session.readyGeneration != transportGen && session.transport.isCurrent(webrtc, transportGen)) {
+                        handleTransportDisconnect(session, webrtc, transportGen, "session_created_timeout", "实时会话未就绪")
+                    }
+                }, 22, TimeUnit.SECONDS)
+            }
             return handshake to transportGen
         } catch (t: Throwable) {
             session.transport.clearIfMatches(webrtc, transportGen)
@@ -1117,15 +1159,6 @@ class SkydiveController(
                             )
                             if (!accepted) return
                             cancelDisconnectGraceFuture(session)
-                            if (session.phase == PHASE_RECONNECTING && !session.safetyPaused) {
-                                emitPhase(session, PHASE_STREAMING)
-                            }
-                            asyncExecutor.execute {
-                                if (session.transport.isCurrent(self, gen)) {
-                                    requestKeyFrame(session)
-                                    self.forceRefreshLatestFrame()
-                                }
-                            }
                         }
                         "DISCONNECTED" -> {
                             scheduleDisconnectGrace(session, self, gen)
@@ -1235,10 +1268,10 @@ class SkydiveController(
             is SkydiveTransportCoordinator.DisconnectAction.Teardown -> {
                 cancelDisconnectGraceFuture(session)
                 asyncExecutor.execute {
-                    val completed = session.params.once && action.code == "server_closed" && session.actionsExecuted.get() > 0
+                    // A closed channel says nothing about whether the goal was reached.
                     teardownSession(
                         session,
-                        completed = completed,
+                        completed = false,
                         stopReason = action.code,
                         errorCode = if (action.code == "server_closed" || action.code == "datachannel_closed") null else action.code,
                         errorMessage = if (action.code == "server_closed" || action.code == "datachannel_closed") null else action.message,
@@ -1268,6 +1301,7 @@ class SkydiveController(
                 detachedToClose?.let { old -> runCatching { old.close() } }
                 detachedToClose = null
                 session.transport.detachActiveForReconnect()?.let { old -> runCatching { old.close() } }
+                session.readyTimeout?.cancel(false)
                 session.confirmGate.reset()
                 session.streamingPreviews.clear()
 
@@ -1369,20 +1403,21 @@ class SkydiveController(
                     backoff = session.reconnectBackoff,
                 )
                 if (!accepted) return
+                session.readyGeneration = originGen
+                session.readyTimeout?.cancel(false)
                 cancelDisconnectGraceFuture(session)
                 if (!session.safetyPaused) {
                     emitPhase(session, PHASE_STREAMING)
                 }
                 asyncExecutor.execute {
                     if (!session.transport.isCurrent(originTransport, originGen)) return@execute
-                    requestKeyFrame(session)
-                    originTransport.forceRefreshLatestFrame()
                     sendInitialPromptIfPending(session, originTransport, originGen)
                 }
             }
             is SkydiveServerEvent.ComputerLabelUpdated -> {
                 val title = event.title?.trim()
                 if (!title.isNullOrEmpty()) {
+                    session.taskReport.record(title)
                     emitLabel(text = title, streaming = false, source = "label_updated", labelId = event.labelId)
                 }
             }
@@ -1448,12 +1483,17 @@ class SkydiveController(
             if (p.op == "cancelled" || p.op == "cancel") {
                 session.streamingPreviews.remove(p.commandId)
                 session.confirmGate.cancelById(p.commandId)
-                onPreviewCancelledHook(session, p.commandId)
+                hudOverlay.cancelSubtitle(p.commandId)
+                annotationOverlay.removePreviewLabel(p.commandId)
+                annotationOverlay.endStroke(p.commandId)
                 continue
             }
-            val typeNorm = p.commandType?.removePrefix("computer.")?.lowercase().orEmpty()
-            val isTextPreview = typeNorm == "label" || p.field == "text" || p.preview != null || p.appendText != null
-            if (!isTextPreview) continue
+            if (p.op == "begin") showActivity(session, p.commandType)
+            if (p.appendPoints.isNotEmpty()) {
+                if (session.params.drawingEnabled) annotationOverlay.previewStroke(p)
+                continue
+            }
+            if (p.preview == null && p.appendText == null) continue
 
             val rawNext = when (p.op) {
                 "begin" -> p.preview ?: p.appendText ?: ""
@@ -1471,10 +1511,11 @@ class SkydiveController(
             if (session.streamingPreviews.size > 64) {
                 session.streamingPreviews.clear()
             }
-            session.streamingPreviews[p.commandId] = nextText
-            if (nextText.isNotBlank()) {
-                emitLabel(text = nextText, streaming = true, source = "preview", labelId = p.commandId)
-                onLabelPreviewHook(session, p.commandId, nextText)
+            if (session.streamingPreviews.put(p.commandId, nextText) == nextText) continue
+            val line = SkydiveDisplayText.visible(nextText) ?: continue
+            emitLabel(text = line, streaming = true, source = "preview", labelId = p.commandId)
+            if (session.params.drawingEnabled && !hudOverlay.isShowing) {
+                annotationOverlay.setPreviewLabel(p.commandId, line)
             }
         }
     }
@@ -1490,7 +1531,7 @@ class SkydiveController(
             session.initialPromptSent.set(false)
             return
         }
-        var finalPrompt = rawPrompt
+        var finalPrompt = if (session.params.once) SkydiveTaskReport.prompt(rawPrompt) else rawPrompt
         if (session.params.uiContext && session.params.captureMode != MODE_BACKGROUND_VIRTUAL && a11yExecutor.isConnected()) {
             val hint = runCatching {
                 a11yExecutor.extractUiContextHint(
@@ -1503,13 +1544,16 @@ class SkydiveController(
                 )
             }.getOrNull()
             if (!hint.isNullOrBlank()) {
-                finalPrompt = "$rawPrompt\n\n$hint"
+                finalPrompt = "$finalPrompt\n\n$hint"
             }
         }
-        if (!session.transport.isCurrent(originTransport, originGen) ||
-            !originTransport.sendDataChannelText(SkydiveEvents.buildInputTextAppend(finalPrompt))
-        ) {
+        if (!session.transport.isCurrent(originTransport, originGen)) {
             session.initialPromptSent.set(false)
+            return
+        }
+        if (!originTransport.sendDataChannelText(SkydiveEvents.buildInputTextAppend(finalPrompt))) {
+            session.initialPromptSent.set(false)
+            handleTransportDisconnect(session, originTransport, originGen, "datachannel_closed", "首条指令未送达")
         }
     }
 
@@ -1532,14 +1576,24 @@ class SkydiveController(
             onConfirmRequest = { commandId, prompt -> emitConfirmRequest(commandId, prompt) },
             onConfirmResolved = { commandId, approved, failCode -> emitConfirmResolved(commandId, approved, failCode) },
             onTaskTitle = { title -> emitLabel(text = title, streaming = false, source = "task") },
+            onTaskFinished = session.taskReport::finish,
+            onHover = { move ->
+                val hover = session.planner.hoverIfIdle(move)
+                if (hover != null && session.pointerEnabled) {
+                    annotationOverlay.showPointer(hover, session.physW, session.physH)
+                }
+                hover != null
+            },
             onDrawingCommand = { commandId, cmd ->
+                showActivity(session, SkydiveEvents.commandTypeName(cmd))
                 session.streamingPreviews.remove(commandId)
+                annotationOverlay.endStroke(commandId, commit = cmd is SkydiveCommand.DrawPolyline || cmd is SkydiveCommand.DrawInk)
                 handleDrawingCommand(session, commandId, cmd)
             },
-            onExecuteActionCommand = { update, _, summary, initialLocked, initialTopPkg, initialNeedsResample ->
+            onExecuteActionCommand = { update, _, summary, initialLocked, initialTopPkg ->
                 var locked = initialLocked
                 var topPkg = initialTopPkg
-                var needsEnvResample = initialNeedsResample
+                var needsEnvResample = false
                 var sawStop = false
                 var cmdError: String? = null
                 val planned = session.planner.plan(update.command)
@@ -1580,6 +1634,15 @@ class SkydiveController(
                         break
                     }
 
+                    if (act is ResolvedAction.Sleep) {
+                        if (!sleepInterruptibly(act.ms) { !isStillCurrent() || session.safetyPaused }) {
+                            cmdError = if (session.safetyPaused) "safety_blocked" else "cancelled"
+                            break
+                        }
+                        needsEnvResample = true
+                        continue
+                    }
+                    showActivity(session, SkydiveEvents.commandTypeName(update.command))
                     val execResult = dispatchResolvedAction(session, act)
                     if (!isStillCurrent()) {
                         return@runSkydiveCommandBatch BatchActionOutcome(
@@ -1614,7 +1677,7 @@ class SkydiveController(
                     }
                 }
 
-                if (cmdError == null) {
+                if (cmdError == null && planned.any { it !is ResolvedAction.NoOp && it !is ResolvedAction.Sleep }) {
                     session.actionsExecuted.incrementAndGet()
                     session.lastActionSummary = summary
                 }
@@ -1632,8 +1695,9 @@ class SkydiveController(
             onSendAck = { results ->
                 // Strictly ACK through originTransport so results never leak across reconnects (R3).
                 val ackJson = SkydiveEvents.buildCommandResults(results)
-                originTransport.sendDataChannelText(ackJson)
-                originTransport.forceRefreshLatestFrame()
+                if (!originTransport.sendDataChannelText(ackJson)) {
+                    handleTransportDisconnect(session, originTransport, originGen, "datachannel_closed", "操作回执未送达")
+                }
             },
             onTerminalStopOrHangup = { sawHangup, sawStop ->
                 if (sawHangup || (sawStop && session.params.once)) {
@@ -1669,30 +1733,43 @@ class SkydiveController(
     }
 
     private fun handleDrawingCommand(session: ActiveSession, commandId: String, cmd: SkydiveCommand): String? {
-        // Basic structural validation so malformed payloads fail with stable wire code.
-        when (cmd) {
-            is SkydiveCommand.DrawPolyline -> if (cmd.points.isEmpty()) return "malformed_drawing"
-            is SkydiveCommand.DrawLabel -> {
-                if (cmd.text.isBlank()) return "malformed_drawing"
-                emitLabel(text = cmd.text.trim(), streaming = false, source = "draw_label", labelId = commandId)
+        val caption = when (cmd) {
+            is SkydiveCommand.DrawLabel -> cmd.text
+            is SkydiveCommand.DrawPlatter -> cmd.text
+            is SkydiveCommand.DrawInk -> cmd.text.takeIf { cmd.tool == "text1" }
+            else -> null
+        }?.trim()
+        if (cmd is SkydiveCommand.DrawPolyline && cmd.points.isEmpty()) return "malformed_drawing"
+        if (cmd is SkydiveCommand.DrawLabel && caption.isNullOrEmpty()) return "malformed_drawing"
+        if (!caption.isNullOrEmpty()) {
+            session.taskReport.record(caption)
+            val anchored = when (cmd) {
+                is SkydiveCommand.DrawLabel -> cmd.positioned
+                is SkydiveCommand.DrawPlatter -> cmd.positioned
+                is SkydiveCommand.DrawInk -> cmd.points.isNotEmpty()
+                else -> false
             }
-            is SkydiveCommand.DrawPlatter -> {
-                val txt = cmd.text?.trim()
-                if (!txt.isNullOrEmpty()) {
-                    emitLabel(text = txt, streaming = false, source = "draw_label", labelId = commandId)
-                }
+            val onCanvas = anchored && session.params.drawingEnabled
+            if (onCanvas) hudOverlay.cancelSubtitle(commandId)
+            emitLabel(text = caption, streaming = false, source = "draw_label", labelId = commandId, showOnHud = !onCanvas)
+            if (!anchored && hudOverlay.isShowing) {
+                annotationOverlay.removePreviewLabel(commandId)
+                return null
             }
-            is SkydiveCommand.DrawInk -> {
-                if (cmd.tool == "text1" && !cmd.text.isNullOrBlank()) {
-                    emitLabel(text = cmd.text.trim(), streaming = false, source = "draw_label", labelId = commandId)
-                }
-            }
-            else -> Unit
         }
         if (!session.params.drawingEnabled) {
             return null
         }
-        return onDrawingCommandHook(session, commandId, cmd)
+        val drawing = if (!caption.isNullOrEmpty()) {
+            val line = SkydiveDisplayText.visible(caption) ?: return null
+            when (cmd) {
+                is SkydiveCommand.DrawLabel -> cmd.copy(text = line)
+                is SkydiveCommand.DrawPlatter -> cmd.copy(text = line)
+                is SkydiveCommand.DrawInk -> cmd.copy(text = line)
+                else -> cmd
+            }
+        } else cmd
+        return onDrawingCommandHook(session, commandId, drawing)
     }
 
     private fun onDrawingCommandHook(session: ActiveSession, commandId: String, cmd: SkydiveCommand): String? {
@@ -1706,19 +1783,6 @@ class SkydiveController(
             }
             is SkydiveAnnotationStore.ApplyResult.Error -> res.code
         }
-    }
-
-    private fun onLabelPreviewHook(session: ActiveSession, commandId: String, text: String) {
-        if (session.params.drawingEnabled) {
-            annotationOverlay.setPreviewLabel(commandId, text)
-        }
-        if (session.params.overlayEnabled && !session.params.once) {
-            hudOverlay.updateSubtitle(text)
-        }
-    }
-
-    private fun onPreviewCancelledHook(session: ActiveSession, commandId: String) {
-        annotationOverlay.removePreviewLabel(commandId)
     }
 
     private fun onClearAnnotationsHook(session: ActiveSession) {
@@ -1792,6 +1856,26 @@ class SkydiveController(
     )
 
     private fun dispatchResolvedAction(session: ActiveSession, action: ResolvedAction): ActionExecOutcome {
+        val resolved = if (action is ResolvedAction.TapText) {
+            if (session.params.captureMode == MODE_BACKGROUND_VIRTUAL || !a11yExecutor.isConnected()) {
+                return ActionExecOutcome(false, "tap_text_unavailable")
+            }
+            val pt = a11yExecutor.findTextPoint(action.text, session.physW, session.physH)
+                ?: return ActionExecOutcome(false, "text_not_found")
+            ResolvedAction.Tap(pt.first, pt.second)
+        } else action
+        val showPointer = session.pointerEnabled && when (resolved) {
+            is ResolvedAction.Tap, is ResolvedAction.LongPress, is ResolvedAction.Swipe, is ResolvedAction.Pinch,
+            is ResolvedAction.TouchDown, is ResolvedAction.TouchMove, is ResolvedAction.TouchUp -> true
+            else -> false
+        }
+        if (showPointer) annotationOverlay.showPointer(resolved, session.physW, session.physH)
+        val result = injectAction(session, resolved)
+        if (showPointer && !result.ok) annotationOverlay.clearPointer()
+        return result
+    }
+
+    private fun injectAction(session: ActiveSession, action: ResolvedAction): ActionExecOutcome {
         if (session.params.captureMode == MODE_MAIN_A11Y) {
             val r = a11yExecutor.execute(action, session.physW, session.physH, session.safetyGuard, session.params.allowSettings)
             val pkg = a11yExecutor.foregroundPackage(session.physW, session.physH)
@@ -1799,29 +1883,8 @@ class SkydiveController(
         }
 
         // Privileged execution (`background_virtual` or `main_privileged`).
-        if (action is ResolvedAction.Sleep) {
-            val ms = action.ms.coerceIn(0L, 30_000L)
-            if (ms > 0L) {
-                try {
-                    Thread.sleep(ms)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return ActionExecOutcome(false, "cancelled")
-                }
-            }
-            return ActionExecOutcome(true)
-        }
         val borrow = session.borrowRef.get()
             ?: return ActionExecOutcome(false, "channel_unavailable")
-
-        if (action is ResolvedAction.TapText) {
-            if (session.params.captureMode == MODE_MAIN_PRIVILEGED && a11yExecutor.isConnected()) {
-                val pt = a11yExecutor.findTextPoint(action.text, session.physW, session.physH)
-                    ?: return ActionExecOutcome(false, "text_not_found")
-                return dispatchResolvedAction(session, ResolvedAction.Tap(pt.first, pt.second))
-            }
-            return ActionExecOutcome(false, "tap_text_unavailable")
-        }
 
         if (action is ResolvedAction.LaunchApp) {
             val reply = runCatching {
@@ -2056,6 +2119,7 @@ class SkydiveController(
         if (session.stopping.get()) return
         val firstPause = !session.safetyPaused || session.safetyRule != verdict.rule
         session.safetyPaused = true
+        session.transport.currentActive()?.first?.setVideoPaused(true)
         session.safetyRule = verdict.rule
         session.safetyReason = verdict.reason
         if (firstPause) {
@@ -2097,7 +2161,11 @@ class SkydiveController(
     }
 
     private fun requestKeyFrame(session: ActiveSession) {
-        if (session.stopping.get()) return
+        if (session.stopping.get() || session.safetyPaused || active !== session) return
+        val now = SystemClock.elapsedRealtime()
+        val previous = session.lastIdrRequestMs.get()
+        if (previous >= 0 && now - previous < 200) return
+        if (!session.lastIdrRequestMs.compareAndSet(previous, now)) return
         if (session.params.captureMode == MODE_BACKGROUND_VIRTUAL) {
             val borrow = session.borrowRef.get() ?: return
             if (borrow.channel.alive()) {
@@ -2162,6 +2230,7 @@ class SkydiveController(
             emitDrawingState(0)
         }
 
+        session.readyTimeout?.cancel(false)
         session.telemetryFuture?.cancel(false)
         session.telemetryFuture = null
         session.watchdogFuture?.cancel(false)
@@ -2215,7 +2284,8 @@ class SkydiveController(
                 completed = completed,
                 stopReason = stopReason,
                 actionsExecuted = session.actionsExecuted.get(),
-                summary = summaryText,
+                summary = session.taskReport.text.orEmpty(),
+                lastAction = session.lastActionSummary,
                 topPackage = session.topPackage,
                 errorCode = errorCode,
                 errorMessage = errorMessage,
@@ -2248,6 +2318,7 @@ class SkydiveController(
 
     private fun emitPhase(session: ActiveSession, phase: String) {
         session.phase = phase
+        if (session.foregroundFeedback || session.params.drawingEnabled) annotationOverlay.setStreaming(phase == PHASE_STREAMING)
         if (session.params.overlayEnabled && !session.params.once && phase != PHASE_STOPPING && phase != PHASE_IDLE) {
             hudOverlay.updatePhase(phase)
         }
@@ -2326,15 +2397,34 @@ class SkydiveController(
         )
     }
 
-    private fun emitLabel(text: String, streaming: Boolean, source: String, labelId: String? = null) {
+    private fun showActivity(session: ActiveSession, type: String?) {
+        if (session.params.once || !hudOverlay.isShowing) return
+        val label = when (type?.removePrefix("computer.")) {
+            "ink", "line", "polyline", "box", "rect", "circle", "arc", "fill" -> R.string.skydive_hud_drawing
+            "scroll", "fling" -> R.string.skydive_hud_scrolling
+            "launch_app", "open_app" -> R.string.skydive_hud_opening
+            "drag", "pinch" -> R.string.skydive_hud_gesture
+            else -> return
+        }
+        hudOverlay.showActivity(label)
+    }
+
+    private fun emitLabel(
+        text: String,
+        streaming: Boolean,
+        source: String,
+        labelId: String? = null,
+        showOnHud: Boolean = true,
+    ) {
+        val line = SkydiveDisplayText.visible(text) ?: return
         val cur = active
-        if (cur != null && cur.params.overlayEnabled && !cur.params.once) {
-            hudOverlay.updateSubtitle(text)
+        if (showOnHud && cur != null && cur.params.overlayEnabled && !cur.params.once) {
+            hudOverlay.updateSubtitle(line, streaming, labelId)
         }
         emitEvent(
             linkedMapOf(
                 "type" to "label",
-                "text" to text,
+                "text" to line,
                 "streaming" to streaming,
                 "source" to source,
                 "labelId" to labelId,
@@ -2384,7 +2474,7 @@ class SkydiveController(
     private fun emitReconnect(attempt: Int, maxAttempts: Int, reason: String, delayMs: Long) {
         val cur = active
         if (cur != null && cur.params.overlayEnabled && !cur.params.once) {
-            hudOverlay.updatePhase(PHASE_RECONNECTING, statusHint = "重连中 $attempt/$maxAttempts")
+            hudOverlay.updatePhase(PHASE_RECONNECTING, statusHint = AppStrings.get(appContext, R.string.skydive_hud_reconnect_attempt, attempt, maxAttempts))
         }
         emitEvent(
             linkedMapOf(

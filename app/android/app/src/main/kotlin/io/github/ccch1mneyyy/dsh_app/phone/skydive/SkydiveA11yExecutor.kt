@@ -370,7 +370,7 @@ class SkydiveA11yExecutor(private val appContext: Context) {
                 }
                 ExecResult(true)
             }
-            ResolvedAction.Stop, ResolvedAction.NoOp -> ExecResult(true)
+            is ResolvedAction.Hover, ResolvedAction.Stop, ResolvedAction.NoOp -> ExecResult(true)
         }
     }
 

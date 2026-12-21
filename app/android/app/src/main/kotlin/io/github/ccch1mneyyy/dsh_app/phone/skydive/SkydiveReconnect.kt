@@ -192,6 +192,7 @@ private val RECOVERABLE_DISCONNECT_CODES = setOf(
     "server_closed",
     "transport_error",
     "ice_timeout",
+    "session_created_timeout",
 )
 
 private val NON_RECOVERABLE_DISCONNECT_CODES = setOf(
@@ -603,7 +604,6 @@ internal fun runSkydiveCommandBatch(
         summary: String,
         initialLocked: Boolean,
         initialTopPkg: String?,
-        initialNeedsResample: Boolean,
     ) -> BatchActionOutcome,
     onEmitAction: (
         commandId: String,
@@ -616,6 +616,8 @@ internal fun runSkydiveCommandBatch(
     onSendAck: (results: List<SkydiveCommandResult>) -> Unit,
     onTerminalStopOrHangup: (sawHangup: Boolean, sawStop: Boolean) -> Unit,
     nowMillisDouble: () -> Double = { SkydiveEvents.unixMillisDouble() },
+    onTaskFinished: (String) -> Unit = {},
+    onHover: (SkydiveCommand.Move) -> Boolean = { false },
 ) {
     if (!isTransportCurrent()) return
     val executable = stampedUpdates.filter { it.update.op.isEmpty() || it.update.op == "ready" }
@@ -625,10 +627,10 @@ internal fun runSkydiveCommandBatch(
     var sawStop = false
     var sawHangup = false
 
-    val envSample = sampleEnvironment()
-    var locked = envSample.first
-    var topPkg = envSample.second
-    var needsEnvResample = false
+    // Caption-only and terminal batches need no foreground IPC or accessibility traversal.
+    var locked = false
+    var topPkg: String? = null
+    var needsEnvResample = true
 
     for (idx in executable.indices) {
         if (!isTransportCurrent()) return
@@ -639,6 +641,13 @@ internal fun runSkydiveCommandBatch(
         val cmdType = SkydiveEvents.commandTypeName(cmd)
         val summary = SkydiveEvents.summarizeCommand(cmd)
 
+        if ((sawStop || sawHangup) && cmd !is SkydiveCommand.Hangup &&
+            cmd !is SkydiveCommand.Stop && cmd !is SkydiveCommand.CancelConfirmation
+        ) {
+            results += SkydiveCommandResult.failed(update.commandId, ts, "cancelled")
+            onEmitAction(update.commandId, cmdType, summary, "failed", "cancelled", topPkg)
+            continue
+        }
         if (cmd is SkydiveCommand.Stop) {
             sawStop = true
             results += SkydiveCommandResult.succeeded(update.commandId, ts)
@@ -717,6 +726,7 @@ internal fun runSkydiveCommandBatch(
                 else -> null
             }?.trim()
             if (!title.isNullOrEmpty()) {
+                if (cmd is SkydiveCommand.TaskFinish) onTaskFinished(title)
                 onTaskTitle(title)
             }
             results += SkydiveCommandResult.succeeded(update.commandId, ts)
@@ -733,7 +743,12 @@ internal fun runSkydiveCommandBatch(
             }
             continue
         }
-        if (cmd is SkydiveCommand.Wait || cmd is SkydiveCommand.Unknown) {
+        if (cmd is SkydiveCommand.Unknown) {
+            results += SkydiveCommandResult.failed(update.commandId, ts, "unsupported_command")
+            onEmitAction(update.commandId, cmdType, summary, "failed", "unsupported_command", topPkg)
+            continue
+        }
+        if (cmd is SkydiveCommand.Wait) {
             results += SkydiveCommandResult.succeeded(update.commandId, ts)
             continue
         }
@@ -743,7 +758,19 @@ internal fun runSkydiveCommandBatch(
             continue
         }
 
-        val outcome = onExecuteActionCommand(update, cmdType, summary, locked, topPkg, needsEnvResample)
+        // Cursor movement is local. A drag is still a control action and needs a fresh environment.
+        if (cmd is SkydiveCommand.Move && onHover(cmd)) {
+            results += SkydiveCommandResult.succeeded(update.commandId, ts)
+            onEmitAction(update.commandId, cmdType, summary, "succeeded", null, topPkg)
+            continue
+        }
+        if (needsEnvResample) {
+            val sample = sampleEnvironment()
+            if (!isTransportCurrent()) return
+            locked = sample.first
+            topPkg = sample.second
+        }
+        val outcome = onExecuteActionCommand(update, cmdType, summary, locked, topPkg)
         if (outcome.abortedByTransportChange || !isTransportCurrent()) return
         locked = outcome.locked
         topPkg = outcome.topPkg

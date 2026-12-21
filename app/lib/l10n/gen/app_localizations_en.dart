@@ -28473,6 +28473,449 @@ class L10nEn extends L10n {
   String get autoResumeUntitled => 'Untitled session';
 
   @override
+  String get skydiveCopySuccess => 'Sign-in link copied';
+
+  @override
+  String get skydiveAccount => 'ChatGPT account';
+
+  @override
+  String get skydiveLoginAgain => 'Sign in again';
+
+  @override
+  String get skydiveLoginAgainHint => 'Refresh access on this device';
+
+  @override
+  String get skydivePasteCallback => 'Paste callback link';
+
+  @override
+  String get skydivePasteCallbackHint => 'Paste the localhost:1455 callback URL';
+
+  @override
+  String get skydiveCopyAuth => 'Copy sign-in link';
+
+  @override
+  String get skydiveCopyAuthHint => 'Sign in with another browser';
+
+  @override
+  String get skydiveLoggedOut => 'Signed out of ChatGPT';
+
+  @override
+  String get skydiveLoginOk => 'Signed in to ChatGPT';
+
+  @override
+  String get skydiveLoginFailed => 'Sign-in failed';
+
+  @override
+  String get skydivePickScreen => 'Choose a control mode';
+
+  @override
+  String get skydiveBackground => 'Virtual screen';
+
+  @override
+  String get skydivePrivileged => 'Main screen · Privileged';
+
+  @override
+  String get skydiveAccessibility => 'Main screen · Accessibility';
+
+  @override
+  String get skydiveBackgroundChoice => 'Virtual screen in the background';
+
+  @override
+  String skydiveBackgroundReady(String mode) {
+    return 'Connected via $mode. Actions stay on a separate screen.';
+  }
+
+  @override
+  String get skydiveBackgroundUnavailable => 'Connect via Shizuku, wireless ADB or root first.';
+
+  @override
+  String get skydiveMainChoice => 'Main screen with privileged access';
+
+  @override
+  String get skydiveMainChoiceHint => 'Share this screen and control it over the privileged channel.';
+
+  @override
+  String get skydiveAccessChoice => 'Main screen with Accessibility';
+
+  @override
+  String get skydiveAccessReady => 'Accessibility is on. Skydive can share and control this screen.';
+
+  @override
+  String get skydiveAccessUnavailable => 'Turn on the accessibility service first.';
+
+  @override
+  String get skydiveOpenDnd => 'Set up background control';
+
+  @override
+  String get skydiveOpenDndHint => 'Connect via Shizuku, wireless ADB or root';
+
+  @override
+  String get skydiveMicBlocked => 'Allow microphone access in system settings.';
+
+  @override
+  String get skydiveMicDenied => 'Microphone access denied';
+
+  @override
+  String get skydiveSendFailed => 'Could not send. Your draft is saved.';
+
+  @override
+  String get skydiveStopFailed => 'Could not stop the session. Try again.';
+
+  @override
+  String get skydiveHandoffFailed => 'Could not move to the main screen. Try again.';
+
+  @override
+  String get skydiveTitle => 'Skydive';
+
+  @override
+  String get skydiveApproval => 'Review';
+
+  @override
+  String get skydiveSubtitle => 'Starting shares the selected screen with ChatGPT';
+
+  @override
+  String get skydiveVoiceSubtitle => 'Starting shares the screen and microphone audio with ChatGPT';
+
+  @override
+  String get skydiveSharing => 'Sharing the selected screen with ChatGPT';
+
+  @override
+  String get skydiveVoiceSharing => 'Sharing the screen and microphone audio with ChatGPT';
+
+  @override
+  String get skydiveOptions => 'Advanced options';
+
+  @override
+  String get skydiveSettings => 'Allow actions in Settings';
+
+  @override
+  String get skydiveSettingsHint => 'Applies to Settings only. Financial and security screens stay protected.';
+
+  @override
+  String get skydiveContext => 'Share initial control positions';
+
+  @override
+  String get skydiveContextHint => 'Use Accessibility when available to locate controls on the first screen.';
+
+  @override
+  String get skydiveInitialApp => 'First app on the virtual screen (optional)';
+
+  @override
+  String get skydiveInitialAppHint => 'Example: com.android.settings';
+
+  @override
+  String get skydiveNoAccount => 'Sign in to ChatGPT';
+
+  @override
+  String get skydiveLoginWaiting => 'Waiting for browser sign-in';
+
+  @override
+  String get skydiveLoginHint => 'Requires a plan with Skydive access. Credentials are encrypted on this device.';
+
+  @override
+  String get skydiveManualHint => 'Use this if your browser does not return here.';
+
+  @override
+  String skydiveAccountId(String id) {
+    return 'Account $id';
+  }
+
+  @override
+  String skydiveExpires(String date) {
+    return 'Access expires $date · Tap to manage';
+  }
+
+  @override
+  String get skydivePlan => 'Plan information';
+
+  @override
+  String get skydiveFree => 'Your free plan may not include Skydive.';
+
+  @override
+  String get skydiveUnknown => 'Unknown';
+
+  @override
+  String get skydiveExpiring => 'Expiring soon';
+
+  @override
+  String skydivePrivateScreen(String mode) {
+    return '$mode is ready. Your main screen stays free.';
+  }
+
+  @override
+  String get skydiveSetUpScreen => 'Tap to set up privileged access or switch modes.';
+
+  @override
+  String get skydiveChannel => 'Voice and interaction';
+
+  @override
+  String get skydiveExperiment => 'Prefer Skydive for phone tasks';
+
+  @override
+  String get skydiveExperimentHint => 'Try Skydive first for regular phone tasks.';
+
+  @override
+  String get skydiveVoice => 'Live voice';
+
+  @override
+  String get skydiveLocked => 'Stop the session to change this.';
+
+  @override
+  String get skydiveVoiceHint => 'Speak your request when the session starts.';
+
+  @override
+  String get skydivePlayback => 'Play spoken replies';
+
+  @override
+  String get skydivePlaybackLive => 'Use the speaker control above.';
+
+  @override
+  String get skydivePlaybackHint => 'Listen through the speaker.';
+
+  @override
+  String get skydiveDraw => 'Screen annotations';
+
+  @override
+  String get skydiveDrawHint => 'Show outlines, sketches and labels on screen.';
+
+  @override
+  String get skydiveOverlay => 'Floating controls';
+
+  @override
+  String get skydiveOverlayHint => 'Read captions, follow up and confirm actions over other apps.';
+
+  @override
+  String get skydiveOverlayAccessibility => 'Captions and controls use Accessibility.';
+
+  @override
+  String get skydiveOverlayApplication => 'Captions and controls appear over other apps.';
+
+  @override
+  String get skydiveOpenSettings => 'Settings';
+
+  @override
+  String get skydiveOverlayMissing => 'To see feedback outside the app, allow overlays or enable Accessibility.';
+
+  @override
+  String get skydiveEnable => 'Enable';
+
+  @override
+  String get skydiveSpeedReasoning => 'Speed and reasoning';
+
+  @override
+  String get skydiveSpeed => 'Model speed';
+
+  @override
+  String get skydiveStandard => 'Standard';
+
+  @override
+  String get skydiveFast => 'Ultrafast';
+
+  @override
+  String get skydiveCost => 'Ultrafast uses more of your quota.';
+
+  @override
+  String get skydiveReasoning => 'Reasoning';
+
+  @override
+  String get skydiveLow => 'Low';
+
+  @override
+  String get skydiveMedium => 'Medium';
+
+  @override
+  String get skydiveHigh => 'High';
+
+  @override
+  String get skydiveBrowser => 'Browser';
+
+  @override
+  String get skydiveVersion => 'OS version';
+
+  @override
+  String get skydivePromptBattery => 'Check the battery in Settings';
+
+  @override
+  String get skydivePromptBrowser => 'Go home and open the browser';
+
+  @override
+  String get skydivePromptVersion => 'Find the system version in Settings';
+
+  @override
+  String get skydiveVoiceHintText => 'Type a task or leave this blank to speak';
+
+  @override
+  String get skydiveTaskHint => 'What would you like Skydive to do?';
+
+  @override
+  String get skydiveStartVoice => 'Start voice session';
+
+  @override
+  String get skydiveStart => 'Start session';
+
+  @override
+  String get skydiveMuted => 'Muted';
+
+  @override
+  String get skydiveMic => 'Microphone';
+
+  @override
+  String get skydiveSpeakerOff => 'Speaker off';
+
+  @override
+  String get skydiveSpeakerOn => 'Speaker on';
+
+  @override
+  String get skydiveInterrupt => 'Interrupt speech';
+
+  @override
+  String skydiveClearDrawings(int count) {
+    return 'Clear marks ($count)';
+  }
+
+  @override
+  String get skydiveFollowUp => 'Ask a follow-up…';
+
+  @override
+  String get skydiveResume => 'Send a request to resume…';
+
+  @override
+  String get skydiveDraft => 'Send when connected…';
+
+  @override
+  String skydiveLastStop(String reason) {
+    return 'Last session ended · $reason';
+  }
+
+  @override
+  String skydiveSafety(String code) {
+    return 'Safety pause · $code';
+  }
+
+  @override
+  String skydiveBlocked(String code) {
+    return 'Blocked · $code';
+  }
+
+  @override
+  String get skydiveHandoff => 'Take over on main screen';
+
+  @override
+  String get skydiveWaiting => 'Waiting for your approval';
+
+  @override
+  String get skydiveDeny => 'Decline';
+
+  @override
+  String get skydiveApprove => 'Allow';
+
+  @override
+  String get skydiveConnecting => 'Connecting';
+
+  @override
+  String get skydiveReconnecting => 'Reconnecting';
+
+  @override
+  String get skydiveVoiceActive => 'Voice active';
+
+  @override
+  String get skydivePaused => 'Paused';
+
+  @override
+  String skydiveFrames(int count) {
+    return '$count frames';
+  }
+
+  @override
+  String skydiveForeground(String name) {
+    return 'Foreground · $name';
+  }
+
+  @override
+  String get skydiveLatest => 'Jump to latest';
+
+  @override
+  String get skydivePasteEmpty => 'Paste a callback link first.';
+
+  @override
+  String get skydivePasteHelp =>
+      'After signing in, copy the localhost:1455/auth/callback?... link from your browser and paste it below.';
+
+  @override
+  String get skydivePaste => 'Paste from clipboard';
+
+  @override
+  String get skydiveLoginFinish => 'Finish sign-in';
+
+  @override
+  String get skydiveDiagnostics => 'Connection';
+
+  @override
+  String get skydiveTest => 'Test live connection';
+
+  @override
+  String get skydiveTestHint => 'Check video, data channel and latency.';
+
+  @override
+  String get skydiveTesting => 'Testing';
+
+  @override
+  String get skydiveCheck => 'Test';
+
+  @override
+  String get skydivePassed => 'Connected';
+
+  @override
+  String get skydiveFailed => 'Test failed';
+
+  @override
+  String skydiveHandshake(int time) {
+    return 'Handshake $time ms';
+  }
+
+  @override
+  String skydiveReady(int time) {
+    return 'Ready $time ms';
+  }
+
+  @override
+  String get skydiveUnknownError => 'Unknown error';
+
+  @override
+  String get skydiveHintPlan => 'Check whether your plan and region support Skydive.';
+
+  @override
+  String get skydiveHintAuth => 'Your session expired. Sign in again in a browser.';
+
+  @override
+  String get skydiveHintRtc => 'Could not establish WebRTC. If you use a proxy, check UDP forwarding.';
+
+  @override
+  String skydiveActions(int count) {
+    return 'Recent actions ($count)';
+  }
+
+  @override
+  String get skydiveClearActions => 'Clear action history';
+
+  @override
+  String get skydiveEdgeGlowHint => 'Shown on the main screen. Shared with Phone Control.';
+
+  @override
+  String get skydivePointer => 'On-screen pointer';
+
+  @override
+  String get skydivePointerHint => 'Show pointer movements, taps and swipes on the main screen.';
+
+  @override
+  String get skydiveTranscript => 'Transcript';
+
+  @override
+  String skydiveHistory(int count) {
+    return 'History · $count';
+  }
+
+  @override
   String get slimTitle => 'Simple mode';
 
   @override

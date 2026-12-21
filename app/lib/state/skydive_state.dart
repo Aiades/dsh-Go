@@ -98,6 +98,7 @@ class SkydiveState {
     this.allowSettings = false,
     this.uiContext = true,
     this.drawingEnabled = true,
+    this.pointerEnabled = true,
     this.overlayEnabled = true,
     this.voiceEnabled = false,
     this.voicePlayback = true,
@@ -137,6 +138,7 @@ class SkydiveState {
   final bool allowSettings;
   final bool uiContext;
   final bool drawingEnabled;
+  final bool pointerEnabled;
   final bool overlayEnabled;
   final bool voiceEnabled;
   final bool voicePlayback;
@@ -177,6 +179,7 @@ class SkydiveState {
     bool? allowSettings,
     bool? uiContext,
     bool? drawingEnabled,
+    bool? pointerEnabled,
     bool? overlayEnabled,
     bool? voiceEnabled,
     bool? voicePlayback,
@@ -214,6 +217,7 @@ class SkydiveState {
     allowSettings: allowSettings ?? this.allowSettings,
     uiContext: uiContext ?? this.uiContext,
     drawingEnabled: drawingEnabled ?? this.drawingEnabled,
+    pointerEnabled: pointerEnabled ?? this.pointerEnabled,
     overlayEnabled: overlayEnabled ?? this.overlayEnabled,
     voiceEnabled: voiceEnabled ?? this.voiceEnabled,
     voicePlayback: voicePlayback ?? this.voicePlayback,
@@ -253,6 +257,7 @@ class SkydiveController extends Notifier<SkydiveState> {
   static const _prefAllowSettings = 'skydive_allow_settings_v1';
   static const _prefUiContext = 'skydive_ui_context_v1';
   static const _prefDrawingEnabled = 'skydive_drawing_enabled_v1';
+  static const _prefPointerEnabled = 'skydive_pointer_enabled_v1';
   static const _prefOverlayEnabled = 'skydive_overlay_enabled_v1';
   static const _prefVoiceEnabled = 'skydive_voice_enabled_v1';
   static const _prefVoicePlayback = 'skydive_voice_playback_v1';
@@ -294,6 +299,7 @@ class SkydiveController extends Notifier<SkydiveState> {
     var allowSettings = false;
     var uiContext = true;
     var drawingEnabled = true;
+    var pointerEnabled = true;
     var overlayEnabled = true;
     var voiceEnabled = false;
     var voicePlayback = true;
@@ -307,6 +313,7 @@ class SkydiveController extends Notifier<SkydiveState> {
       allowSettings = prefs.getBool(_prefAllowSettings) ?? false;
       uiContext = prefs.getBool(_prefUiContext) ?? true;
       drawingEnabled = prefs.getBool(_prefDrawingEnabled) ?? true;
+      pointerEnabled = prefs.getBool(_prefPointerEnabled) ?? true;
       overlayEnabled = prefs.getBool(_prefOverlayEnabled) ?? true;
       voiceEnabled = prefs.getBool(_prefVoiceEnabled) ?? false;
       voicePlayback = prefs.getBool(_prefVoicePlayback) ?? true;
@@ -332,6 +339,7 @@ class SkydiveController extends Notifier<SkydiveState> {
       allowSettings: allowSettings,
       uiContext: uiContext,
       drawingEnabled: drawingEnabled,
+      pointerEnabled: pointerEnabled,
       overlayEnabled: overlayEnabled,
       voiceEnabled: voiceEnabled,
       voicePlayback: voicePlayback,
@@ -376,7 +384,10 @@ class SkydiveController extends Notifier<SkydiveState> {
     switch (event) {
       case SkydivePhaseEvent(:final phase, :final sessionId):
         final active = phase != 'idle' && phase != 'stopped' && phase != 'failed';
+        final resumed = phase == 'streaming';
         state = state.copyWith(
+          lastError: resumed ? null : state.lastError,
+          safetyAlert: resumed ? null : state.safetyAlert,
           phase: phase,
           sessionActive: active,
           activeVoiceEnabled: active ? state.activeVoiceEnabled : false,
@@ -665,6 +676,23 @@ class SkydiveController extends Notifier<SkydiveState> {
     await _savePref((prefs) => prefs.setBool(_prefDrawingEnabled, enabled));
   }
 
+  Future<bool> setPointerEnabled(bool enabled) async {
+    if (state.sessionActive) {
+      final ok = await _channel.setPointerEnabled(enabled);
+      if (!ref.mounted) return ok;
+      if (!ok) {
+        state = state.copyWith(lastError: 'skydive_send_failed');
+        return false;
+      }
+    }
+    state = state.copyWith(
+      pointerEnabled: enabled,
+      lastError: state.lastError == 'skydive_send_failed' ? null : state.lastError,
+    );
+    await _savePref((prefs) => prefs.setBool(_prefPointerEnabled, enabled));
+    return true;
+  }
+
   Future<void> setOverlayEnabled(bool enabled) async {
     if (state.sessionActive || _startingSession) return;
     state = state.copyWith(overlayEnabled: enabled);
@@ -872,6 +900,9 @@ class SkydiveController extends Notifier<SkydiveState> {
         reconnectNotice: null,
         drawingCount: 0,
         messages: List.unmodifiable(initialMessages),
+        sessionId: null,
+        actions: const [],
+        telemetry: const SkydiveTelemetry(),
         phase: 'connecting',
         sessionActive: true,
         activeVoiceEnabled: voiceLive,
@@ -893,6 +924,7 @@ class SkydiveController extends Notifier<SkydiveState> {
         voiceEnabled: voiceLive,
         voicePlayback: state.voicePlayback,
         drawingEnabled: state.drawingEnabled,
+        pointerEnabled: state.pointerEnabled,
         overlayEnabled: state.overlayEnabled,
       );
       if (!ref.mounted) return res.ok;
@@ -908,6 +940,8 @@ class SkydiveController extends Notifier<SkydiveState> {
         );
         return false;
       }
+      // A stop event may arrive while the native handshake reply is still queued.
+      if (!state.sessionActive) return false;
       state = state.copyWith(
         sessionActive: true,
         activeVoiceEnabled: voiceLive,
@@ -932,8 +966,13 @@ class SkydiveController extends Notifier<SkydiveState> {
   Future<bool> sendInstruction(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return false;
-    final ok = await _channel.sendInstruction(trimmed);
-    if (ok && ref.mounted) {
+    try {
+      final ok = await _channel.sendInstruction(trimmed);
+      if (!ref.mounted) return ok;
+      if (!ok) {
+        state = state.copyWith(lastError: 'skydive_send_failed');
+        return false;
+      }
       final next = [
         ...state.messages,
         SkydiveMessage(
@@ -946,23 +985,31 @@ class SkydiveController extends Notifier<SkydiveState> {
       if (next.length > maxMessageEntries) {
         next.removeRange(0, next.length - maxMessageEntries);
       }
-      state = state.copyWith(messages: List.unmodifiable(next));
+      state = state.copyWith(messages: List.unmodifiable(next), lastError: null);
+      return true;
+    } on SkydiveSendFailure catch (e) {
+      if (ref.mounted) state = state.copyWith(lastError: e.message);
+      return false;
     }
-    return ok;
   }
 
   Future<bool> handoffToMain() async {
     final ok = await _channel.handoffToMain();
-    if (ok && ref.mounted) {
-      state = state.copyWith(safetyAlert: null);
+    if (ref.mounted) {
+      state = ok
+          ? state.copyWith(safetyAlert: null, lastError: null)
+          : state.copyWith(lastError: 'skydive_handoff_failed');
     }
     return ok;
   }
 
   Future<bool> stopSession() async {
     final ok = await _channel.stopSession();
-    if (ref.mounted) {
+    if (ref.mounted && !ok) {
+      state = state.copyWith(lastError: 'skydive_stop_failed');
+    } else if (ref.mounted) {
       state = state.copyWith(
+        lastError: null,
         sessionActive: false,
         activeVoiceEnabled: false,
         phase: 'stopped',

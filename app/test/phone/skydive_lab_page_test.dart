@@ -9,6 +9,8 @@ import 'package:dsh_app/ui/common/segmented_pill.dart';
 import 'package:dsh_app/ui/common/status_chip.dart';
 import 'package:dsh_app/ui/phone/phone_widgets.dart';
 import 'package:dsh_app/ui/phone/skydive/skydive_lab_page.dart';
+import 'package:dsh_app/ui/theme/app_icons.dart';
+import 'package:dsh_app/ui/theme/motion.dart';
 import 'package:dsh_app/voice/voice_bridge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -82,6 +84,17 @@ class _LabFakeChannel extends SkydiveChannel {
   int audioClearCalls = 0;
   int openOverlaySettingsCalls = 0;
   int stopCalls = 0;
+  final instructions = <String>[];
+  Completer<bool>? nextSend;
+
+  @override
+  Future<bool> sendInstruction(String text) {
+    instructions.add(text);
+    return nextSend?.future ?? Future.value(true);
+  }
+
+  @override
+  Future<bool> handoffToMain() async => false;
 
   @override
   Stream<SkydiveEvent> get events => _events;
@@ -117,6 +130,7 @@ class _LabFakeChannel extends SkydiveChannel {
     bool voicePlayback = true,
     bool drawingEnabled = true,
     bool overlayEnabled = true,
+    bool pointerEnabled = true,
   }) async {
     starts.add({
       'prompt': prompt,
@@ -128,6 +142,7 @@ class _LabFakeChannel extends SkydiveChannel {
       'voicePlayback': voicePlayback,
       'drawingEnabled': drawingEnabled,
       'overlayEnabled': overlayEnabled,
+      'pointerEnabled': pointerEnabled,
     });
     return const SkydiveStartResult(ok: true, sessionId: 'sd_lab_1');
   }
@@ -179,10 +194,13 @@ Future<void> _pumpLab(
   WidgetTester tester, {
   required _LabFakeChannel channel,
   required _LabFakeVoiceBridge voice,
+  Size size = const Size(390, 2200),
+  Brightness brightness = Brightness.light,
+  bool animations = false,
   SkydiveCredentials? creds,
 }) async {
   tester.view.devicePixelRatio = 2;
-  tester.view.physicalSize = const Size(390, 2200) * 2;
+  tester.view.physicalSize = size * 2;
   tester.view.padding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
   tester.view.viewPadding = const FakeViewPadding(top: 32 * 2, bottom: 24 * 2);
   addTearDown(tester.view.reset);
@@ -194,8 +212,9 @@ Future<void> _pumpLab(
 
   await tester.pumpWidget(
     goldenApp(
-      home: const SkydiveLabPage(),
-      brightness: Brightness.light,
+      home: const AppMotionScope(fluid: true, child: SkydiveLabPage()),
+      animations: animations,
+      brightness: brightness,
       overrides: [
         ...phoneOverrides(runtime),
         skydiveChannelProvider.overrideWithValue(channel),
@@ -206,6 +225,35 @@ Future<void> _pumpLab(
   );
   await settlePhone(tester);
   expect(fakePhone.calls, isNotEmpty);
+}
+
+Future<void> _startPhoneSession(
+  WidgetTester tester,
+  _LabFakeChannel channel,
+  Brightness brightness, {
+  bool animations = false,
+}) async {
+  await _pumpLab(
+    tester,
+    channel: channel,
+    voice: _LabFakeVoiceBridge(VoicePermission.granted),
+    size: const Size(390, 844),
+    brightness: brightness,
+    animations: animations,
+    creds: const SkydiveCredentials(
+      accessToken: 'tok_lab',
+      accountId: 'acct_lab',
+      planType: 'plus',
+      expiresAt: 9999999999,
+    ),
+  );
+  expect(find.byKey(const ValueKey('skydive-account-button')).hitTestable(), findsOneWidget);
+  await tester.tap(find.text('打开设置查看电池'));
+  await settlePhone(tester);
+  await tester.tap(find.byKey(const ValueKey('skydive-start-button')));
+  await settlePhone(tester);
+  expect(channel.starts, hasLength(1));
+  expect(find.byKey(const ValueKey('skydive-send')).hitTestable(), findsOneWidget);
 }
 
 void main() {
@@ -246,7 +294,8 @@ void main() {
     expect(find.byType(PhoneOptionsFold), findsOneWidget);
 
     // Tap SegmentedPill segments and quick prompt CapsuleChoiceChip.
-    await tester.tap(find.text('极速 10×'));
+    expect(find.text('极速模式会消耗更多额度'), findsOneWidget);
+    await tester.tap(find.text('极速'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('高'));
     await tester.pumpAndSettle();
@@ -327,7 +376,7 @@ void main() {
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-playback-switch'))).onChanged, isNull);
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-drawing-switch'))).onChanged, isNull);
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-overlay-switch'))).onChanged, isNull);
-    expect(find.text('会话运行中，停止后可切换'), findsNWidgets(3));
+    expect(find.text('会话运行中，停止后可切换'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('skydive-mic-mute-button')));
     await tester.pumpAndSettle();
@@ -411,6 +460,7 @@ void main() {
     expect(channel.starts.single['maxDurationSec'], 0);
     expect(channel.starts.single['drawingEnabled'], isTrue);
     expect(channel.starts.single['overlayEnabled'], isTrue);
+    expect(channel.starts.single['pointerEnabled'], isTrue);
 
     // Emit streaming label, confirmation request, drawing count, and reconnect notice.
     events.add(const SkydiveLabelEvent(text: '我已找到设置开关', streaming: true, labelId: 'lbl_1'));
@@ -439,5 +489,161 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('skydive-audio-clear-button')));
     await tester.pumpAndSettle();
     expect(channel.audioClearCalls, 1);
+  });
+
+  testWidgets('follow-up drafts wait for connection and protect edits across send replies', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream);
+    await _startPhoneSession(tester, channel, Brightness.light);
+
+    final send = find.byKey(const ValueKey('skydive-send'));
+    final draft = find.byType(TextField).first;
+    await tester.enterText(draft, '  回到桌面  ');
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    events.add(const SkydivePhaseEvent(phase: 'streaming'));
+    await settlePhone(tester);
+
+    final sending = channel.nextSend = Completer<bool>();
+    await tester.tap(send);
+    await tester.pump();
+    expect(tester.widget<IconButton>(send).onPressed, isNull);
+    expect(channel.instructions, ['回到桌面']);
+    await tester.enterText(draft, '查看系统版本');
+    sending.complete(true);
+    await settlePhone(tester);
+    expect(tester.widget<TextField>(draft).controller!.text, '查看系统版本');
+
+    channel.nextSend = Completer<bool>()..complete(false);
+    await tester.tap(send);
+    await settlePhone(tester);
+    expect(tester.widget<TextField>(draft).controller!.text, '查看系统版本');
+    expect(find.text('未能发送，已保留输入内容'), findsWidgets);
+    channel.nextSend = null;
+    await tester.tap(send);
+    await settlePhone(tester);
+    expect(tester.widget<TextField>(draft).controller!.text, isEmpty);
+  });
+
+  testWidgets('streaming captions preserve history position and isolate fast updates', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    await _startPhoneSession(tester, _LabFakeChannel(events.stream), Brightness.dark);
+    events.add(const SkydivePhaseEvent(phase: 'streaming'));
+    await settlePhone(tester);
+    expect(find.text('正在与 ChatGPT 共享所选屏幕'), findsOneWidget);
+    expect(find.byKey(const ValueKey('skydive-account-button')), findsNothing);
+    events.add(const SkydiveLabelEvent(text: '当前电量 18%，省电模式未开启。', labelId: 'battery'));
+    events.add(const SkydiveConfirmRequestEvent(commandId: 'cfm', prompt: '是否开启省电模式？后台同步可能会暂停。'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('skydive-confirm-deny')).hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('skydive-confirm-deny')));
+    await tester.pumpAndSettle();
+    final voice = find.byKey(const ValueKey('skydive-voice-switch'));
+    final previous = tester.widget<Switch>(voice);
+    const captions = [
+      '正在查看耗电统计', '上次充电到现在', '已使用 7 小时', '亮屏 3 小时',
+      '按耗电量排序', '查看后台用电', '已找到主要耗电应用', '地图占比 22%',
+      '浏览器占比 15%', '检查屏幕亮度', '自动亮度已开启', '核对电池健康度',
+      '电池状态正常', '未连接充电器', '正在估算剩余时间', '预计还能使用 2 小时',
+    ];
+    for (var i = 0; i < captions.length; i++) {
+      events.add(SkydiveLabelEvent(
+        text: captions[i],
+        streaming: i == 15,
+        labelId: 'label_$i',
+        timestampMs: DateTime(2026, 1, 1, 18, 20 + i ~/ 2).millisecondsSinceEpoch,
+      ));
+    }
+    events.add(const SkydiveTelemetryEvent(
+      fps: 10, width: 480, height: 1056, framesSent: 100, keyFramesSent: 5, rttMs: 38,
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(voice), same(previous));
+    expect(find.textContaining('100 帧'), findsOneWidget);
+    expect(find.text(captions.last).hitTestable(), findsOneWidget);
+    expect(find.textContaining(captions[14]), findsNothing);
+    final compact = find.byKey(const ValueKey('skydive-messages-box'));
+    expect(tester.getSize(compact).height, lessThan(90));
+    expect(find.descendant(of: compact, matching: find.byIcon(AppIcons.generating)), findsNothing);
+    expect(find.descendant(of: compact, matching: find.byIcon(AppIcons.steer)), findsNothing);
+    expect(tester.getTopLeft(find.text(captions.last)).dx, tester.getTopLeft(compact).dx);
+    await tester.tap(find.byKey(const ValueKey('skydive-history-toggle')));
+    await tester.pumpAndSettle();
+    final timeline = find.byKey(const ValueKey('skydive-history'));
+    expect(find.descendant(of: timeline, matching: find.byType(Icon)), findsNothing);
+    expect(tester.getTopLeft(find.text(captions.last)).dx, tester.getTopLeft(timeline).dx);
+    expect(find.textContaining(captions[14]).hitTestable(), findsOneWidget);
+    await tester.drag(timeline, const Offset(0, 170));
+    await tester.pumpAndSettle();
+    events.add(const SkydiveLabelEvent(text: '预计还能使用 2 小时 10 分钟', streaming: false, labelId: 'label_15'));
+    await tester.pumpAndSettle();
+    expect(find.text('预计还能使用 2 小时 10 分钟').hitTestable(), findsNothing);
+    await tester.tap(find.text('回到最新消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('预计还能使用 2 小时 10 分钟').hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('skydive-history-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('预计还能使用 2 小时 10 分钟').hitTestable(), findsOneWidget);
+    expect(find.textContaining(captions[14]), findsNothing);
+
+    events.add(const SkydiveSafetyEvent(code: 'blocked', reason: '需要手动操作', canHandoff: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('移到主屏接管'));
+    await tester.pumpAndSettle();
+    expect(find.text('未能移到主屏，请重试'), findsOneWidget);
+    await tester.drag(find.byKey(const ValueKey('skydive-voice-switch')), const Offset(0, -460));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('skydive-stop-button')).hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('pointer and phone edge glow can be changed separately from drawing', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    await _pumpLab(
+      tester,
+      channel: _LabFakeChannel(events.stream),
+      voice: _LabFakeVoiceBridge(VoicePermission.granted),
+      creds: const SkydiveCredentials(accessToken: 'test', accountId: 'demo', planType: 'plus', expiresAt: 9999999999),
+    );
+    final pointer = find.byKey(const ValueKey('skydive-pointer-switch'));
+    final glow = find.byKey(const ValueKey('skydive-edge-glow-switch'));
+    expect(tester.widget<Switch>(pointer).value, isTrue);
+    final oldGlow = tester.widget<Switch>(glow).value;
+    await tester.tap(pointer);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(pointer).value, isFalse);
+    expect(tester.widget<Switch>(glow).value, oldGlow);
+    await tester.tap(glow);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(glow).value, !oldGlow);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-drawing-switch'))).value, isTrue);
+  });
+
+  testWidgets('motion keeps the stop control available and captions stationary as text finalizes', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream);
+    await _startPhoneSession(tester, channel, Brightness.light, animations: true);
+    events.add(const SkydivePhaseEvent(phase: 'streaming'));
+    events.add(const SkydiveLabelEvent(text: '正在查看电池用量', streaming: true, labelId: 'battery'));
+    await settlePhone(tester);
+    await tester.pump(AppMotion.standard);
+    final caption = find.text('正在查看电池用量');
+    final original = tester.getRect(caption);
+    events.add(const SkydiveLabelEvent(text: '正在查看电池用量', labelId: 'battery'));
+    await settlePhone(tester);
+    expect(tester.getRect(caption), original);
+
+    events.add(const SkydiveConfirmRequestEvent(commandId: 'approve', prompt: '是否启用省电模式？'));
+    await tester.pump();
+    await tester.pump(AppMotion.press);
+    final stop = find.byKey(const ValueKey('skydive-stop-button'));
+    expect(stop.hitTestable(), findsOneWidget);
+    await tester.tap(stop);
+    await settlePhone(tester);
+    expect(channel.stopCalls, 1);
+    expect(find.byKey(const ValueKey('skydive-confirm-card')), findsNothing);
+    expect(find.byKey(const ValueKey('skydive-account-button')).hitTestable(), findsOneWidget);
   });
 }

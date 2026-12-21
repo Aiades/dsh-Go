@@ -259,7 +259,14 @@ internal class SkydiveStreamSession(private val context: Context) {
                         runCatching { mc.releaseOutputBuffer(index, false) }
                     }
                 }
-                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
+                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                    // Closing the socket wakes the reader. Release the codec off its callback thread.
+                    restoreExecutor.execute {
+                        synchronized(stateLock) {
+                            if (gen == sessionGen.get()) stopLocked()
+                        }
+                    }
+                }
                 override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) = Unit
             }
 

@@ -97,6 +97,8 @@ class GeometryTracker(initial: GeometrySnapshot) {
 }
 
 sealed class ResolvedAction {
+    // Cursor-only motion never becomes touch input or a completed task step.
+    data class Hover(val x: Int, val y: Int) : ResolvedAction()
     data class Tap(val x: Int, val y: Int) : ResolvedAction()
     data class LongPress(val x: Int, val y: Int, val durationMs: Long) : ResolvedAction()
     data class TouchDown(val x: Int, val y: Int) : ResolvedAction()
@@ -213,9 +215,15 @@ class SkydiveActionPlanner(private val geometry: GeometryTracker) {
         }
     }
 
+    fun hoverIfIdle(cmd: SkydiveCommand.Move): ResolvedAction.Hover? {
+        if (dragging) return null
+        val (vx, vy) = updateCursor(geometry.load(), cmd.x, cmd.y)
+        return ResolvedAction.Hover(vx, vy)
+    }
+
     private fun planMove(snap: GeometrySnapshot, cmd: SkydiveCommand.Move): List<ResolvedAction> {
+        hoverIfIdle(cmd)?.let { return listOf(it) }
         val (vx, vy) = updateCursor(snap, cmd.x, cmd.y)
-        if (!dragging) return listOf(ResolvedAction.NoOp)
         return when (val es = edgeState) {
             EdgeState.Injected -> listOf(ResolvedAction.NoOp)
             EdgeState.None -> listOf(ResolvedAction.TouchMove(vx, vy))

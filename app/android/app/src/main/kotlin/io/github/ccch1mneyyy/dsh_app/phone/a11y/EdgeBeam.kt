@@ -64,18 +64,26 @@ internal class EdgeBeam(private val context: Context, private val wm: WindowMana
 
     private val frame = Choreographer.FrameCallback { onFrame() }
 
-    /** Adds the window, faded out, for a [dark] or light screen and the app's accent [seed]; false when refused. */
-    fun attach(title: CharSequence, dark: Boolean, seed: Int, hidden: Boolean): Boolean {
+    /** An embedded rim shares the host's non-touchable window and its opacity budget. */
+    fun prepareLayer(dark: Boolean, seed: Int) {
         view.setLook(dark, seed)
-        if (attached) return true
         val motion = OverlayMotion.on()
         clock = EdgeBeamClock(motion)
         view.travels = motion
         removeWhenGone = false
         view.show(0f, 0f, 0.0)
+        fitScreen()
+    }
+
+    /** Adds the window, faded out, for a [dark] or light screen and the app's accent [seed]; false when refused. */
+    fun attach(title: CharSequence, dark: Boolean, seed: Int, hidden: Boolean): Boolean {
+        if (attached) {
+            view.setLook(dark, seed)
+            return true
+        }
+        prepareLayer(dark, seed)
         view.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
         params.title = title
-        fitScreen()
         return try {
             wm.addView(view, params)
             true

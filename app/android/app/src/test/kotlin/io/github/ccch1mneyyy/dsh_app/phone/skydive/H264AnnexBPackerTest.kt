@@ -71,6 +71,19 @@ class H264AnnexBPackerTest {
         assertArrayEquals(concat(sc4, sps, sc4, pps, sc4, sei, sc4, idr), second!!.bytes)
     }
 
+    @Test fun normalDeltaReusesCaptureBufferAndResumeRequiresFreshIdr() {
+        val packer = H264AnnexBPacker()
+        packer.processFrame(concat(sc4, sps, sc4, pps, sc4, idr), true, 480, 1056)
+        val delta = concat(sc4, sei, sc4, pSlice)
+        assertSame(delta, packer.processFrame(delta, false, 480, 1056)!!.bytes)
+        assertArrayEquals(delta, packer.processFrame(concat(sc3, sei, sc4, pSlice), false, 480, 1056)!!.bytes)
+        packer.requireNewIdr()
+        assertNull(packer.lastIdrFrame())
+        assertNull(packer.processFrame(delta, false, 480, 1056))
+        assertArrayEquals(concat(sc4, sps, sc4, pps, sc4, idr),
+            packer.processFrame(concat(sc4, idr), true, 480, 1056)!!.bytes)
+    }
+
     @Test fun resolutionChangeResetsCacheAndWaitsForNewIdr() {
         val packer = H264AnnexBPacker()
         val idrPortrait = packer.processFrame(
@@ -143,7 +156,7 @@ class H264AnnexBPackerTest {
         assertEquals(p4, factory.pollMatchingFrame(80_000_000L, keyFrameRequested = false))
     }
 
-    @Test fun pollMatchingFramePrefersLatestQueuedIdrOrFallsBackToLastIdrOnKeyRequest() {
+    @Test fun keyRequestPrefersQueuedIdrAndNeverReplaysAnAlreadyPresentedScreen() {
         val factory = PassthroughH264EncoderFactory {}
         val idr1 = PackedFrame(concat(sc4, sps, sc4, pps, sc4, idr, byteArrayOf(1)), isKeyFrame = true, width = 480, height = 1056)
         val p2 = PackedFrame(concat(sc4, pSlice, byteArrayOf(2)), isKeyFrame = false, width = 480, height = 1056)
@@ -158,9 +171,9 @@ class H264AnnexBPackerTest {
         factory.enqueueFrame(idr3, 30_000_000L)
         assertEquals(idr3, factory.pollMatchingFrame(20_000_000L, keyFrameRequested = true))
 
-        // PLI arrives when only a P-frame is queued: consumes P-frame and falls back to lastIdr (idr3).
+        // A later PLI must wait for new content, even if the previous IDR had the same size.
         factory.enqueueFrame(p4, 40_000_000L)
-        assertEquals(idr3, factory.pollMatchingFrame(40_000_000L, keyFrameRequested = true))
+        assertNull(factory.pollMatchingFrame(40_000_000L, keyFrameRequested = true))
         assertNull(factory.pollMatchingFrame(40_000_000L, keyFrameRequested = false))
 
         factory.releaseResources()

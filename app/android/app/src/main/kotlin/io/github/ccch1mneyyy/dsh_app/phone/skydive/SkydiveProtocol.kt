@@ -356,6 +356,7 @@ sealed class SkydiveCommand {
         val size: SkydiveSize?,
         val text: String?,
         val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+        val positioned: Boolean = true,
     ) : SkydiveCommand()
 
     data class DrawLabel(
@@ -363,6 +364,7 @@ sealed class SkydiveCommand {
         val at: SkydivePoint,
         val text: String,
         val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+        val positioned: Boolean = true,
     ) : SkydiveCommand()
 
     data class DrawInk(
@@ -632,18 +634,19 @@ object SkydiveEvents {
             // Iron rule: preview ops (begin/delta/cancelled/cancel) NEVER enter `updates`,
             // never execute input actions, and never receive a `computer.command.results` ACK.
             if (op in PREVIEW_OPS) {
-                val cmdMap = item["command"] as? Map<*, *>
-                val commandType = (item["command_type"] as? String)
-                    ?: (cmdMap?.get("type") as? String)
-                val previewText = asStringOrJson(item["preview"])?.take(MAX_TEXT_CHARS)
+                val preview = SkydiveDisplayText.decode(item["preview"])
+                val payload = preview as? Map<*, *> ?: item["command"] as? Map<*, *>
+                val commandType = (payload?.get("type") as? String) ?: (item["command_type"] as? String)
                 val field = item["field"] as? String
+                val previewText = SkydiveDisplayText.caption(preview, commandType, field)
                 val rawAppend = item["append"]
-                var appendText: String? = null
-                var appendPoints: List<SkydivePoint> = emptyList()
-                when (rawAppend) {
-                    is String -> appendText = rawAppend.take(MAX_TEXT_CHARS)
-                    is List<*> -> appendPoints = parsePointList(rawAppend, MAX_POINTS_PER_STROKE)
-                }
+                val appendText = if (rawAppend is String) {
+                    SkydiveDisplayText.caption(SkydiveDisplayText.decode(rawAppend), commandType, field)
+                } else null
+                val ink = (payload?.get("ink") as? Map<*, *>) ?: payload
+                val points = rawAppend as? List<*> ?: if (op == "begin") ink?.get("points") as? List<*> else null
+                val appendPoints = if (ink?.get("tool") == "eraser") emptyList()
+                    else parsePointList(points, MAX_POINTS_PER_STROKE)
                 previewUpdates += SkydivePreviewUpdate(
                     op = op,
                     commandId = commandId,
@@ -803,10 +806,10 @@ object SkydiveEvents {
                 val at = parsePoint(cmd["at"])
                     ?: parsePoint(cmd["origin"])
                     ?: pointFromXY(cmd["x"], cmd["y"])
-                    ?: SkydivePoint(0.5, 0.5)
                 SkydiveCommand.DrawPlatter(
                     id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
-                    at = at,
+                    at = at ?: SkydivePoint(0.5, 0.5),
+                    positioned = at != null,
                     size = parseSize(cmd["size"]),
                     text = ((cmd["text"] as? String) ?: (cmd["title"] as? String))?.take(MAX_TEXT_CHARS),
                     style = parseStyle(cmd["style"]),
@@ -816,11 +819,11 @@ object SkydiveEvents {
                 val at = parsePoint(cmd["at"])
                     ?: parsePoint(cmd["origin"])
                     ?: pointFromXY(cmd["x"], cmd["y"])
-                    ?: SkydivePoint(40.0, 40.0)
                 val text = ((cmd["text"] as? String) ?: (cmd["title"] as? String) ?: "").take(MAX_TEXT_CHARS)
                 SkydiveCommand.DrawLabel(
                     id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
-                    at = at,
+                    at = at ?: SkydivePoint(40.0, 40.0),
+                    positioned = at != null,
                     text = text,
                     style = parseStyle(cmd["style"]),
                 )

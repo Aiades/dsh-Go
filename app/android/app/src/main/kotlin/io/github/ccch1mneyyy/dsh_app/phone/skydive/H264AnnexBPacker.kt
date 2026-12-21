@@ -1,7 +1,5 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
-import java.io.ByteArrayOutputStream
-
 data class PackedFrame(
     val bytes: ByteArray,
     val isKeyFrame: Boolean,
@@ -40,11 +38,16 @@ class H264AnnexBPacker {
     private var lastHeight: Int = 0
 
     @Synchronized
+    fun requireNewIdr() {
+        awaitingIdr = true
+        lastIdr = null
+    }
+
+    @Synchronized
     fun reset() {
         cachedSps = null
         cachedPps = null
-        awaitingIdr = true
-        lastIdr = null
+        requireNewIdr()
         lastWidth = 0
         lastHeight = 0
     }
@@ -60,117 +63,88 @@ class H264AnnexBPacker {
             reset()
         }
 
-        val nalus = splitAnnexBNalus(data)
-        if (nalus.isEmpty()) return null
-
         var hasIdr = false
         var hasVcl = false
-        for (nalu in nalus) {
-            when (nalu[0].toInt() and 0x1F) {
-                NAL_SPS -> cachedSps = nalu
-                NAL_PPS -> cachedPps = nalu
-                NAL_IDR_SLICE -> {
-                    hasIdr = true
-                    hasVcl = true
-                }
-                NAL_NON_IDR_SLICE, NAL_DPA, NAL_DPB, NAL_DPC -> {
-                    hasVcl = true
+        var bodySize = 0
+        var parameterSize = 0
+        var canonical = true
+        var nextOffset = 0
+        forEachNalu(data) { start, end ->
+            val type = data[start].toInt() and 0x1f
+            canonical = canonical && start == nextOffset + 4 && data[start - 4] == ZERO
+            nextOffset = end
+            when (type) {
+                NAL_SPS -> cachedSps = data.copyOfRange(start, end)
+                NAL_PPS -> cachedPps = data.copyOfRange(start, end)
+                else -> {
+                    bodySize += 4 + end - start
+                    if (type == NAL_IDR_SLICE) hasIdr = true
+                    if (type in NAL_NON_IDR_SLICE..NAL_IDR_SLICE) hasVcl = true
                 }
             }
+            if (type == NAL_SPS || type == NAL_PPS) parameterSize += 4 + end - start
         }
         lastWidth = width
         lastHeight = height
-
-        if (!hasVcl) {
-            // Codec-config (SPS/PPS only) or SEI-only packet: parameter sets are now cached.
-            return null
+        if (!hasVcl || (!hasIdr && awaitingIdr)) return null
+        // Capture owns a distinct immutable byte array per access unit, including the socket path.
+        if (!hasIdr && canonical && nextOffset == data.size) {
+            return PackedFrame(data, false, width, height)
         }
 
+        val sps = if (hasIdr) cachedSps ?: return null else null
+        val pps = if (hasIdr) cachedPps ?: return null else null
+        val prefixSize = if (sps != null && pps != null) sps.size + pps.size + 8 else 0
+        val out = ByteArray(bodySize + if (hasIdr) prefixSize else parameterSize)
+        var offset = 0
+        fun append(bytes: ByteArray, start: Int, end: Int) {
+            out[offset + 3] = ONE
+            bytes.copyInto(out, offset + 4, start, end)
+            offset += 4 + end - start
+        }
+        if (sps != null && pps != null) {
+            append(sps, 0, sps.size)
+            append(pps, 0, pps.size)
+        }
+        forEachNalu(data) { start, end ->
+            val type = data[start].toInt() and 0x1f
+            if (!hasIdr || (type != NAL_SPS && type != NAL_PPS)) append(data, start, end)
+        }
+        val packed = PackedFrame(out, hasIdr, width, height)
         if (hasIdr) {
-            val sps = cachedSps ?: return null
-            val pps = cachedPps ?: return null
-            val out = ByteArrayOutputStream(data.size + sps.size + pps.size + 16)
-            writeStartCodeNalu(out, sps)
-            writeStartCodeNalu(out, pps)
-            for (nalu in nalus) {
-                val nalType = nalu[0].toInt() and 0x1F
-                // Strip inline SPS/PPS so KEY_PREPEND_HEADER_TO_SYNC_FRAMES=1 never produces duplicates.
-                if (nalType == NAL_SPS || nalType == NAL_PPS) continue
-                writeStartCodeNalu(out, nalu)
-            }
-            val packed = PackedFrame(
-                bytes = out.toByteArray(),
-                isKeyFrame = true,
-                width = width,
-                height = height,
-            )
             awaitingIdr = false
             lastIdr = packed
-            return packed
         }
-
-        if (awaitingIdr) {
-            return null
-        }
-
-        val out = ByteArrayOutputStream(data.size + nalus.size * 4)
-        for (nalu in nalus) {
-            writeStartCodeNalu(out, nalu)
-        }
-        return PackedFrame(
-            bytes = out.toByteArray(),
-            isKeyFrame = false,
-            width = width,
-            height = height,
-        )
+        return packed
     }
 
-    private fun writeStartCodeNalu(out: ByteArrayOutputStream, nalu: ByteArray) {
-        out.write(START_CODE_4)
-        out.write(nalu)
-    }
-
-    private fun splitAnnexBNalus(data: ByteArray): List<ByteArray> {
-        val starts = ArrayList<Pair<Int, Int>>(4) // (startCodeOffset, payloadOffset)
+    private inline fun forEachNalu(data: ByteArray, visit: (Int, Int) -> Unit) {
+        var start = -1
         var i = 0
-        val n = data.size
-        while (i + 2 < n) {
+        while (i + 2 < data.size) {
             if (data[i] == ZERO && data[i + 1] == ZERO) {
-                if (i + 3 < n && data[i + 2] == ZERO && data[i + 3] == ONE) {
-                    starts += i to (i + 4)
-                    i += 4
-                    continue
+                val length = when {
+                    data[i + 2] == ONE -> 3
+                    data[i + 2] == ZERO && i + 3 < data.size && data[i + 3] == ONE -> 4
+                    else -> 0
                 }
-                if (data[i + 2] == ONE) {
-                    starts += i to (i + 3)
-                    i += 3
+                if (length > 0) {
+                    if (start >= 0 && start < i) visit(start, i)
+                    i += length
+                    start = i
                     continue
                 }
             }
             i++
         }
-        if (starts.isEmpty()) return emptyList()
-
-        val result = ArrayList<ByteArray>(starts.size)
-        for (idx in starts.indices) {
-            val payloadStart = starts[idx].second
-            val payloadEnd = if (idx + 1 < starts.size) starts[idx + 1].first else n
-            if (payloadEnd > payloadStart) {
-                result += data.copyOfRange(payloadStart, payloadEnd)
-            }
-        }
-        return result
+        if (start >= 0 && start < data.size) visit(start, data.size)
     }
 
     private companion object {
         private const val ZERO: Byte = 0
         private const val ONE: Byte = 1
-        private val START_CODE_4 = byteArrayOf(0, 0, 0, 1)
 
         private const val NAL_NON_IDR_SLICE = 1
-        private const val NAL_DPA = 2
-        private const val NAL_DPB = 3
-        private const val NAL_DPC = 4
         private const val NAL_IDR_SLICE = 5
         private const val NAL_SPS = 7
         private const val NAL_PPS = 8

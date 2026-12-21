@@ -265,9 +265,9 @@ class SkydiveReconnectTest {
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { upd, _, _, locked, topPkg, needsResample ->
+            onExecuteActionCommand = { upd, _, _, locked, topPkg ->
                 executedIds += upd.commandId
-                BatchActionOutcome(null, locked, topPkg, needsResample)
+                BatchActionOutcome(null, locked, topPkg, false)
             },
             onEmitAction = { _, _, _, _, _, _ -> },
             onSendAck = { ackedResults = it },
@@ -284,7 +284,8 @@ class SkydiveReconnectTest {
 
     @Test fun commandBatchForcesEnvironmentResampleAfterConfirmApproved() {
         val gate = SkydiveConfirmGate()
-        var resampleFlagSeenByNextAction: Boolean? = null
+        var foregroundAtAction: String? = null
+        var approved = false
         var sampleCount = 0
 
         val updates = listOf(
@@ -300,15 +301,16 @@ class SkydiveReconnectTest {
             isTransportCurrent = { true },
             isSafetyPaused = { false },
             sampleEnvironment = {
+                assertTrue("foreground sample must follow approval", approved)
                 sampleCount++
                 false to "com.example.safe"
             },
-            onConfirmRequest = { cmdId, _ -> gate.resolve(cmdId, approved = true) },
+            onConfirmRequest = { cmdId, _ -> approved = true; gate.resolve(cmdId, approved = true) },
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { _, _, _, locked, topPkg, needsResample ->
-                resampleFlagSeenByNextAction = needsResample
+            onExecuteActionCommand = { _, _, _, locked, topPkg ->
+                foregroundAtAction = topPkg
                 BatchActionOutcome(null, locked, topPkg, false)
             },
             onEmitAction = { _, _, _, _, _, _ -> },
@@ -317,7 +319,7 @@ class SkydiveReconnectTest {
         )
 
         assertEquals(1, sampleCount)
-        assertEquals(true, resampleFlagSeenByNextAction)
+        assertEquals("com.example.safe", foregroundAtAction)
     }
 
     @Test fun confirmGatePreCancelsFromPreviewAndSubsequentCancelConfirmationWithoutBlocking() {
@@ -345,7 +347,7 @@ class SkydiveReconnectTest {
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { _, _, _, _, _, _ -> throw AssertionError("aborted command must not run") },
+            onExecuteActionCommand = { _, _, _, _, _ -> throw AssertionError("aborted command must not run") },
             onEmitAction = { _, _, _, _, _, _ -> },
             onSendAck = { ack1 = it },
             onTerminalStopOrHangup = { _, _ -> },
@@ -377,7 +379,7 @@ class SkydiveReconnectTest {
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { _, _, _, l, p, r -> BatchActionOutcome(null, l, p, r) },
+            onExecuteActionCommand = { _, _, _, l, p -> BatchActionOutcome(null, l, p, false) },
             onEmitAction = { _, _, _, _, _, _ -> },
             onSendAck = { ackA = it },
             onTerminalStopOrHangup = { _, _ -> },
@@ -397,12 +399,65 @@ class SkydiveReconnectTest {
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { _, _, _, l, p, r -> BatchActionOutcome(null, l, p, r) },
+            onExecuteActionCommand = { _, _, _, l, p -> BatchActionOutcome(null, l, p, false) },
             onEmitAction = { _, _, _, _, _, _ -> },
             onSendAck = { ackB = it },
             onTerminalStopOrHangup = { _, _ -> },
         )
         assertEquals(listOf("succeeded", "succeeded"), ackB!!.map { it.status })
+    }
+
+    @Test fun terminalCommandsCancelTrailingTapsAndSkipUnnecessaryForegroundQueries() {
+        for (terminal in listOf(SkydiveCommand.Stop, SkydiveCommand.Hangup)) {
+            val gate = SkydiveConfirmGate()
+            val report = SkydiveTaskReport()
+            val batch = listOf(
+                SkydiveCommand.Move(SkydiveCoord.Absolute(12.0), SkydiveCoord.Absolute(14.0)),
+                SkydiveCommand.TaskFinish("id", "已查到"),
+                SkydiveCommand.Unknown("future.action"),
+                terminal,
+                SkydiveCommand.Click("left", null, null),
+            ).mapIndexed { index, cmd -> SkydiveCommandUpdate("ready", index.toString(), null, cmd) }
+            var ack = emptyList<SkydiveCommandResult>()
+            var stopped = false
+            runSkydiveCommandBatch(
+                stampedUpdates = gate.stampBatchAndApplyCancellations(batch),
+                confirmGate = gate,
+                confirmTimeoutMs = 1L,
+                isTransportCurrent = { true },
+                isSafetyPaused = { false },
+                sampleEnvironment = { error("no control requires a foreground sample") },
+                onConfirmRequest = { _, _ -> },
+                onConfirmResolved = { _, _, _ -> },
+                onTaskTitle = {},
+                onTaskFinished = report::finish,
+                onHover = { true },
+                onDrawingCommand = { _, _ -> null },
+                onExecuteActionCommand = { _, _, _, _, _ -> error("tap after stop") },
+                onEmitAction = { _, _, _, _, _, _ -> },
+                onSendAck = { ack = it },
+                onTerminalStopOrHangup = { hangup, stop ->
+                    assertEquals(terminal == SkydiveCommand.Hangup, hangup)
+                    assertEquals(terminal == SkydiveCommand.Stop, stop)
+                    stopped = true
+                },
+            )
+            assertTrue(stopped)
+            assertEquals(listOf("succeeded", "succeeded", "failed", "succeeded", "failed"), ack.map { it.status })
+            assertEquals("unsupported_command", ack[2].code)
+            assertEquals("cancelled", ack.last().code)
+            assertEquals("已查到", report.text)
+        }
+    }
+
+    @Test fun taskReportPrefersTheLatestAnswerOverTaskTitles() {
+        val report = SkydiveTaskReport()
+        assertEquals(null, report.text)
+        report.record("正在查询")
+        report.record(" 当前电量 88% ")
+        report.record(" ")
+        report.finish("查询电池")
+        assertEquals("当前电量 88%", report.text)
     }
 
     @Test fun commandBatchAbortsWithoutAckOrHangupWhenTransportGenerationChanges() {
@@ -432,12 +487,12 @@ class SkydiveReconnectTest {
             onConfirmResolved = { _, _, _ -> },
             onTaskTitle = {},
             onDrawingCommand = { _, _ -> null },
-            onExecuteActionCommand = { _, _, _, locked, topPkg, needsResample ->
+            onExecuteActionCommand = { _, _, _, locked, topPkg ->
                 actionsRun++
                 // Simulate reconnect replacing peer1 with peer2 mid-batch (R3).
                 val gen2 = coord.registerInFlight("peer2")!!
                 coord.publishInFlight("peer2", gen2)
-                BatchActionOutcome(null, locked, topPkg, needsResample)
+                BatchActionOutcome(null, locked, topPkg, false)
             },
             onEmitAction = { _, _, _, _, _, _ -> },
             onSendAck = { ackSent = true },
