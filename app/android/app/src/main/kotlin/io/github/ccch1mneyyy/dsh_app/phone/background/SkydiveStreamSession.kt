@@ -160,6 +160,7 @@ internal class SkydiveStreamSession(private val context: Context) {
                 Proto.OP_SKYDIVE_INJECT -> handleInject(request)
                 Proto.OP_SKYDIVE_LAUNCH -> handleLaunch(request)
                 Proto.OP_SKYDIVE_REQUEST_IDR -> handleRequestIdr()
+                Proto.OP_SKYDIVE_SET_BITRATE -> handleSetBitrate(request)
                 Proto.OP_SKYDIVE_HANDOFF -> handleHandoff()
                 Proto.OP_SKYDIVE_STATUS -> handleStatus()
                 else -> failure("invalidArguments")
@@ -423,6 +424,21 @@ internal class SkydiveStreamSession(private val context: Context) {
             })
         }
         return Bundle().apply { putBoolean(Proto.OK, true) }
+    }
+
+    private fun handleSetBitrate(request: Bundle): Bundle {
+        val codec = encoder
+        if (!active || codec == null) return failure("notActive")
+        val bps = request.getInt(Proto.SKYDIVE_BITRATE, 0).coerceIn(300_000, 12_000_000)
+        runCatching {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps)
+            })
+        }
+        return Bundle().apply {
+            putBoolean(Proto.OK, true)
+            putInt(Proto.SKYDIVE_BITRATE, bps)
+        }
     }
 
     private fun handleHandoff(): Bundle = synchronized(stateLock) {

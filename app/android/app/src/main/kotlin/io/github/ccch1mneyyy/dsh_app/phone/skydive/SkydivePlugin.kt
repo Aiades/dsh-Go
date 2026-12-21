@@ -191,11 +191,12 @@ class SkydivePlugin :
     }
 
     private fun parseStartParams(call: MethodCall, forceOnce: Boolean): SkydiveController.StartParams {
+        val once = forceOnce || call.argument<Boolean>("once") == true
         val maxDur = when (val raw = call.argument<Any>("maxDurationSec")) {
             is Int -> raw
             is Long -> raw.toInt()
             is Double -> raw.toInt()
-            else -> 180
+            else -> if (once) 180 else 0
         }
         return SkydiveController.StartParams(
             accessToken = call.argument<String>("accessToken").orEmpty(),
@@ -205,13 +206,15 @@ class SkydivePlugin :
             speed = call.argument<String>("speed") ?: "default",
             model = call.argument<String>("model"),
             reasoning = call.argument<String>("reasoning") ?: "low",
-            once = forceOnce || call.argument<Boolean>("once") == true,
+            once = once,
             maxDurationSec = maxDur.coerceIn(0, 3_600),
             initialPackage = call.argument<String>("initialPackage"),
             allowSettings = call.argument<Boolean>("allowSettings") == true,
             uiContext = call.argument<Boolean>("uiContext") != false,
             voiceEnabled = call.argument<Boolean>("voiceEnabled") == true,
             voicePlayback = call.argument<Boolean>("voicePlayback") != false,
+            drawingEnabled = call.argument<Boolean>("drawingEnabled") != false,
+            overlayEnabled = call.argument<Boolean>("overlayEnabled") != false,
         )
     }
 

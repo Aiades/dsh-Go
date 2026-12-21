@@ -310,37 +310,64 @@ class SkydiveWebRtcSession(
         }
     }
 
-    fun collectRttMs(timeoutMs: Long = 1_000L): Double? {
-        if (closed.get()) return null
-        val pc = peerConnection ?: return null
+    data class NetworkStats(
+        val rttMs: Double?,
+        val fractionLost: Double?,
+    )
+
+    fun collectRttMs(timeoutMs: Long = 1_000L): Double? = collectNetworkStats(timeoutMs).rttMs
+
+    fun collectNetworkStats(timeoutMs: Long = 1_000L): NetworkStats {
+        if (closed.get()) return NetworkStats(rttMs = null, fractionLost = null)
+        val pc = peerConnection ?: return NetworkStats(rttMs = null, fractionLost = null)
         val latch = CountDownLatch(1)
-        val result = AtomicReference<Double?>(null)
+        val result = AtomicReference(NetworkStats(rttMs = null, fractionLost = null))
         try {
             pc.getStats { report ->
                 try {
                     var rttSec: Double? = null
+                    var nominatedRtt = false
+                    var lossFraction: Double? = null
+                    var videoLoss = false
                     for (stats in report.statsMap.values) {
-                        if (stats.type == "candidate-pair") {
-                            val curRtt = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
-                            if (curRtt != null && curRtt.isFinite() && curRtt >= 0.0) {
-                                val state = stats.members["state"] as? String
-                                val nominated = stats.members["nominated"] as? Boolean ?: false
-                                if (state == "succeeded" || nominated) {
-                                    rttSec = curRtt
-                                    break
+                        when (stats.type) {
+                            "candidate-pair" -> {
+                                val curRtt = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
+                                if (curRtt != null && curRtt.isFinite() && curRtt >= 0.0) {
+                                    val state = stats.members["state"] as? String
+                                    val nominated = stats.members["nominated"] as? Boolean ?: false
+                                    if (state == "succeeded" || nominated) {
+                                        rttSec = curRtt
+                                        nominatedRtt = true
+                                    } else if (!nominatedRtt && rttSec == null) {
+                                        rttSec = curRtt
+                                    }
                                 }
-                                if (rttSec == null) rttSec = curRtt
+                            }
+                            "remote-inbound-rtp" -> {
+                                val kind = (stats.members["kind"] as? String)
+                                    ?: (stats.members["mediaType"] as? String)
+                                val rawLoss = (stats.members["fractionLost"] as? Number)?.toDouble()
+                                if (rawLoss != null && rawLoss.isFinite() && rawLoss >= 0.0) {
+                                    val clamped = rawLoss.coerceIn(0.0, 1.0)
+                                    if (kind.equals("video", ignoreCase = true)) {
+                                        lossFraction = clamped
+                                        videoLoss = true
+                                    } else if (!videoLoss && lossFraction == null) {
+                                        lossFraction = clamped
+                                    }
+                                }
                             }
                         }
                     }
-                    result.set(rttSec?.times(1000.0))
+                    result.set(NetworkStats(rttMs = rttSec?.times(1000.0), fractionLost = lossFraction))
                 } finally {
                     latch.countDown()
                 }
             }
             latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
-            return null
+            return NetworkStats(rttMs = null, fractionLost = null)
         }
         return result.get()
     }
@@ -384,6 +411,18 @@ class SkydiveWebRtcSession(
         val pcOk = pc == null || runCatching { pc.setAudioPlayout(!muted) }.isSuccess
         if (admOk && pcOk) speakerMutedFlag = muted
         admOk && pcOk
+    }
+
+    /**
+     * Flushes stale remote voice playout buffers on server/user `audio_clear` while preserving
+     * the user's current speaker-mute setting.
+     */
+    fun clearAudioPlayout(): Boolean = synchronized(audioControlLock) {
+        if (closed.get() || !voiceEnabledFlag) return false
+        val pc = peerConnection ?: return false
+        val offOk = runCatching { pc.setAudioPlayout(false) }.isSuccess
+        val onOk = if (speakerMutedFlag) true else runCatching { pc.setAudioPlayout(true) }.isSuccess
+        offOk && onOk
     }
 
     private fun requestVoiceAudioFocus() {

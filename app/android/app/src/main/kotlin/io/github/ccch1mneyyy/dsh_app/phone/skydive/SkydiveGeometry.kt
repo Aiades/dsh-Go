@@ -192,7 +192,24 @@ class SkydiveActionPlanner(private val geometry: GeometryTracker) {
                 if (text.isEmpty()) listOf(ResolvedAction.NoOp) else listOf(ResolvedAction.TapText(text))
             }
             SkydiveCommand.Stop -> listOf(ResolvedAction.Stop)
-            SkydiveCommand.Wait, is SkydiveCommand.Unknown -> listOf(ResolvedAction.NoOp)
+            SkydiveCommand.Wait,
+            is SkydiveCommand.DrawRect,
+            is SkydiveCommand.DrawCircle,
+            is SkydiveCommand.DrawArc,
+            is SkydiveCommand.DrawLine,
+            is SkydiveCommand.DrawPolyline,
+            is SkydiveCommand.DrawPlatter,
+            is SkydiveCommand.DrawLabel,
+            is SkydiveCommand.DrawInk,
+            SkydiveCommand.ClearAnnotations,
+            is SkydiveCommand.Confirm,
+            SkydiveCommand.CancelConfirmation,
+            SkydiveCommand.Hangup,
+            is SkydiveCommand.TaskActivate,
+            is SkydiveCommand.TaskFinish,
+            is SkydiveCommand.TaskDismiss,
+            is SkydiveCommand.Unknown,
+            -> listOf(ResolvedAction.NoOp)
         }
     }
 

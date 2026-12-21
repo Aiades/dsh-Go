@@ -52,7 +52,7 @@ class SkydiveProtocolTest {
         }
     }
 
-    @Test fun buildHandshakeBodyNormalizesPlatformAndOmitsBlankModel() {
+    @Test fun buildHandshakeBodyNormalizesPlatformAndCapabilities() {
         val body = SkydiveHandshakeClient.buildHandshakeBody(
             offerSdp = "v=0\r\n",
             config = SkydiveSessionConfig(platform = "android", reasoningEffort = "high", model = "sd-ultrafast"),
@@ -70,23 +70,42 @@ class SkydiveProtocolTest {
         assertEquals("sd-ultrafast", session["model"])
         assertEquals("macos", computer["platform"])
         assertEquals("high", computer["reasoning_effort"])
-        assertEquals(mapOf("supported" to emptyList<Any>()), computer["drawing"])
-        assertEquals(emptyList<Any>(), computer["previews"])
-        assertEquals(mapOf("client_action_freshness" to 1L), computer["timing"])
+        assertEquals(mapOf("supported" to listOf("ink", "annotations.clear")), computer["drawing"])
+        assertEquals(listOf("label_text"), computer["previews"])
+        assertEquals(listOf("confirm", "hangup"), computer["command_extensions"])
+        assertEquals(
+            mapOf(
+                "sleep_mode" to "relative",
+                "client_monotonic" to true,
+                "client_action_freshness" to true,
+            ),
+            computer["timing"],
+        )
         assertEquals("webrtc", transport["type"])
         assertEquals("v=0\r\n", transport["sdp"])
 
-        val winNoModel = SkydiveHandshakeClient.buildHandshakeBody(
+        // Probe/disabled configuration keeps drawing/previews empty and omits command_extensions.
+        val probeBody = SkydiveHandshakeClient.buildHandshakeBody(
             offerSdp = "v=0\r\n",
-            config = SkydiveSessionConfig(platform = "Windows", reasoningEffort = "bogus", model = "  "),
+            config = SkydiveSessionConfig(
+                platform = "Windows",
+                reasoningEffort = "bogus",
+                model = "  ",
+                enableDrawing = false,
+                enablePreviews = false,
+                enableExtensions = false,
+            ),
         )
         @Suppress("UNCHECKED_CAST")
-        val s2 = (Json.parse(winNoModel) as Map<String, Any?>)["session"] as Map<String, Any?>
+        val s2 = (Json.parse(probeBody) as Map<String, Any?>)["session"] as Map<String, Any?>
         @Suppress("UNCHECKED_CAST")
         val c2 = s2["computer"] as Map<String, Any?>
         assertFalse(s2.containsKey("model"))
         assertEquals("windows", c2["platform"])
         assertEquals("low", c2["reasoning_effort"])
+        assertEquals(mapOf("supported" to emptyList<Any>()), c2["drawing"])
+        assertEquals(emptyList<Any>(), c2["previews"])
+        assertFalse(c2.containsKey("command_extensions"))
     }
 
     @Test fun createSessionVerifiesExactHeadersAndStatusSemantics() {
@@ -285,7 +304,136 @@ class SkydiveProtocolTest {
 
         val errFlat = SkydiveEvents.parseServerEvent("""{"type":"error","code":"bad","message":"oops"}""")
         assertEquals(SkydiveServerEvent.Error("bad", "oops"), errFlat)
-        assertEquals(SkydiveServerEvent.Closed, SkydiveEvents.parseServerEvent("""{"type":"closed"}"""))
+        assertEquals(
+            SkydiveServerEvent.SessionClosed(reason = null, message = null),
+            SkydiveEvents.parseServerEvent("""{"type":"closed"}"""),
+        )
+        assertEquals(
+            SkydiveServerEvent.SessionClosed(reason = "expired", message = "session ended"),
+            SkydiveEvents.parseServerEvent("""{"type":"session.closed","reason":"expired","message":"session ended"}"""),
+        )
+        assertEquals(
+            SkydiveServerEvent.ComputerLabelUpdated(labelId = "lbl_1", title = "正在打开设置"),
+            SkydiveEvents.parseServerEvent("""{"type":"computer.label.updated","label_id":"lbl_1","title":"正在打开设置"}"""),
+        )
+        assertEquals(
+            SkydiveServerEvent.AudioClear,
+            SkydiveEvents.parseServerEvent("""{"type":"audio_clear"}"""),
+        )
+        assertEquals(
+            SkydiveServerEvent.SafetyFinished(outcome = "blocked", explanation = "支付页已拦截"),
+            SkydiveEvents.parseServerEvent("""{"type":"computer.safety.finished","outcome":"blocked","explanation":"支付页已拦截"}"""),
+        )
+    }
+
+    @Test fun parseDrawingAndInteractiveCommandsWithAllPointFormatsAndPreviewSeparation() {
+        val raw = """
+            {
+              "type": "computer.commands",
+              "batch_seq": 7,
+              "updates": [
+                {"op": "begin", "id": "pv_lbl", "command_type": "computer.label", "preview": "你好"},
+                {"op": "delta", "command_id": "pv_lbl", "field": "text", "append": "，世界"},
+                {"op": "delta", "id": "pv_ink", "field": "points", "append": ["10,20", [30, 40], {"x": 50, "y": 60}]},
+                {"op": "cancelled", "id": "pv_confirm"},
+                {"op": "ready", "id": "d_rect", "command": {"type": "box", "origin": [0.1, 0.2], "to": {"x": 0.5, "y": 0.6}, "style": {"stroke": "#38BDF8", "width": 4}}},
+                {"op": "ready", "command_id": "d_fill", "command": {"type": "computer.fill", "at": "100,200", "size": [80, 40], "style": {"fill": "red"}}},
+                {"op": "ready", "id": "d_circle", "command": {"type": "circle", "center": [0.5, 0.5], "radius": 0.1}},
+                {"op": "ready", "id": "d_arc", "command": {"type": "computer.arc", "center": {"x": 200, "y": 300}, "radius": 40, "start_degrees": 15, "end_degrees": 210}},
+                {"op": "ready", "id": "d_line", "command": {"type": "line", "from": "10,20", "to": "90,120"}},
+                {"op": "ready", "id": "d_poly", "command": {"type": "polyline", "points": [[1, 2], {"x": 3, "y": 4}, "5,6"]}},
+                {"op": "ready", "id": "d_platter", "command": {"type": "platter", "at": [0.3, 0.4], "size": {"w": 120, "h": 44}, "text": "点这里"}},
+                {"op": "ready", "id": "d_label", "command": {"type": "computer.label", "at": "240,500", "text": "开关在这里"}},
+                {"op": "ready", "id": "d_ink", "command": {"type": "computer.ink", "tool": "pen2", "gesture": "stroke", "color": "orange", "size": 6, "points": ["10,20", "30,40"]}},
+                {"op": "ready", "id": "d_ink_text", "command": {"type": "ink", "tool": "text1", "points": ["0.5,0.25"], "text": "高亮备注"}},
+                {"op": "ready", "id": "d_clear", "command": {"type": "annotations.clear"}},
+                {"op": "ready", "id": "i_confirm", "command": {"type": "confirm", "text": "确认发送消息吗？"}},
+                {"op": "ready", "id": "i_cancel", "command": {"type": "confirm.cancel"}},
+                {"op": "ready", "id": "i_hangup", "command": {"type": "hangup"}},
+                {"op": "ready", "id": "t_act", "command": {"type": "task.activate", "task_id": 12, "title": "查天气"}},
+                {"op": "ready", "id": "t_fin", "command": {"type": "task.finish", "task_id": "12", "title": "已查完"}},
+                {"op": "ready", "id": "t_dis", "command": {"type": "task.dismiss", "task_id": "12"}}
+              ]
+            }
+        """.trimIndent()
+
+        val ev = SkydiveEvents.parseServerEvent(raw) as SkydiveServerEvent.ComputerCommands
+        // Preview ops are parsed into previewUpdates and NEVER enter executable updates.
+        assertEquals(4, ev.previewUpdates.size)
+        assertEquals("begin", ev.previewUpdates[0].op)
+        assertEquals("pv_lbl", ev.previewUpdates[0].commandId)
+        assertEquals("你好", ev.previewUpdates[0].preview)
+        assertEquals("delta", ev.previewUpdates[1].op)
+        assertEquals("，世界", ev.previewUpdates[1].appendText)
+        assertEquals("text", ev.previewUpdates[1].field)
+        assertEquals(
+            listOf(SkydivePoint(10.0, 20.0), SkydivePoint(30.0, 40.0), SkydivePoint(50.0, 60.0)),
+            ev.previewUpdates[2].appendPoints,
+        )
+        assertEquals("cancelled", ev.previewUpdates[3].op)
+        assertEquals("pv_confirm", ev.previewUpdates[3].commandId)
+
+        assertEquals(17, ev.updates.size)
+        assertFalse(ev.updates.any { it.commandId.startsWith("pv_") })
+
+        val byId = ev.updates.associateBy({ it.commandId }, { it.command })
+        val rect = byId["d_rect"] as SkydiveCommand.DrawRect
+        assertEquals("box", rect.kind)
+        assertEquals(SkydivePoint(0.1, 0.2), rect.origin)
+        assertEquals(SkydivePoint(0.5, 0.6), rect.to)
+        assertEquals("#38BDF8", rect.style.stroke)
+        assertEquals(4.0, rect.style.width!!, 0.001)
+
+        val fill = byId["d_fill"] as SkydiveCommand.DrawRect
+        assertEquals("fill", fill.kind)
+        assertEquals(SkydivePoint(100.0, 200.0), fill.origin)
+        assertEquals(SkydiveSize(80.0, 40.0), fill.size)
+
+        val circle = byId["d_circle"] as SkydiveCommand.DrawCircle
+        assertEquals(SkydivePoint(0.5, 0.5), circle.center)
+        assertEquals(0.1, circle.radius, 0.001)
+
+        val arc = byId["d_arc"] as SkydiveCommand.DrawArc
+        assertEquals(15.0, arc.startDegrees, 0.001)
+        assertEquals(210.0, arc.endDegrees, 0.001)
+
+        val line = byId["d_line"] as SkydiveCommand.DrawLine
+        assertEquals(SkydivePoint(10.0, 20.0), line.from)
+        assertEquals(SkydivePoint(90.0, 120.0), line.to)
+
+        val poly = byId["d_poly"] as SkydiveCommand.DrawPolyline
+        assertEquals(3, poly.points.size)
+        assertEquals(SkydivePoint(5.0, 6.0), poly.points[2])
+
+        val platter = byId["d_platter"] as SkydiveCommand.DrawPlatter
+        assertEquals("点这里", platter.text)
+        assertEquals(SkydiveSize(120.0, 44.0), platter.size)
+
+        val label = byId["d_label"] as SkydiveCommand.DrawLabel
+        assertEquals(SkydivePoint(240.0, 500.0), label.at)
+        assertEquals("开关在这里", label.text)
+
+        val ink = byId["d_ink"] as SkydiveCommand.DrawInk
+        assertEquals("pen2", ink.tool)
+        assertEquals("stroke", ink.gesture)
+        assertEquals("orange", ink.color)
+        assertEquals(listOf(SkydivePoint(10.0, 20.0), SkydivePoint(30.0, 40.0)), ink.points)
+
+        val inkText = byId["d_ink_text"] as SkydiveCommand.DrawInk
+        assertEquals("text1", inkText.tool)
+        assertEquals("stroke", inkText.gesture)
+        assertEquals("高亮备注", inkText.text)
+
+        assertEquals(SkydiveCommand.ClearAnnotations, byId["d_clear"])
+        assertEquals(SkydiveCommand.Confirm("确认发送消息吗？"), byId["i_confirm"])
+        assertEquals(SkydiveCommand.CancelConfirmation, byId["i_cancel"])
+        assertEquals(SkydiveCommand.Hangup, byId["i_hangup"])
+        assertEquals(SkydiveCommand.TaskActivate("12", "查天气"), byId["t_act"])
+        assertEquals(SkydiveCommand.TaskFinish("12", "已查完"), byId["t_fin"])
+        assertEquals(SkydiveCommand.TaskDismiss("12", null), byId["t_dis"])
+
+        assertEquals("""{"type":"annotations.clear"}""", SkydiveEvents.buildAnnotationsClear())
+        assertEquals("""{"type":"audio_clear"}""", SkydiveEvents.buildAudioClear())
     }
 
     @Test fun buildInputTextAppendAndCommandResultsMatchWireSchema() {

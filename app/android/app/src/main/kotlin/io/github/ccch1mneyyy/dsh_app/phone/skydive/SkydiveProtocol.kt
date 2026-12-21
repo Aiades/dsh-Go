@@ -25,6 +25,9 @@ data class SkydiveSessionConfig(
     val platform: String = "macos",
     val reasoningEffort: String = "low",
     val model: String? = "sd-fast",
+    val enableDrawing: Boolean = true,
+    val enablePreviews: Boolean = true,
+    val enableExtensions: Boolean = true,
 )
 
 data class SkydiveHandshakeResponse(
@@ -89,13 +92,30 @@ object SkydiveHandshakeClient {
             "low", "medium", "high", "xhigh" -> config.reasoningEffort.trim().lowercase(Locale.ROOT)
             else -> "low"
         }
+        val drawingSupported = if (config.enableDrawing) {
+            listOf("ink", "annotations.clear")
+        } else {
+            emptyList()
+        }
+        val previews = if (config.enablePreviews) {
+            listOf("label_text")
+        } else {
+            emptyList()
+        }
         val computer = linkedMapOf<String, Any?>(
             "platform" to normalizedPlatform,
             "reasoning_effort" to normalizedReasoning,
-            "drawing" to linkedMapOf("supported" to emptyList<String>()),
-            "previews" to emptyList<String>(),
-            "timing" to linkedMapOf("client_action_freshness" to 1),
+            "drawing" to linkedMapOf("supported" to drawingSupported),
+            "previews" to previews,
+            "timing" to linkedMapOf(
+                "sleep_mode" to "relative",
+                "client_monotonic" to true,
+                "client_action_freshness" to true,
+            ),
         )
+        if (config.enableExtensions) {
+            computer["command_extensions"] = listOf("confirm", "hangup")
+        }
         val session = linkedMapOf<String, Any?>(
             "type" to "skydive",
         )
@@ -235,6 +255,24 @@ sealed class SkydiveCoord {
     data class Scalar(val value: Double) : SkydiveCoord()
 }
 
+data class SkydivePoint(
+    val x: Double,
+    val y: Double,
+)
+
+data class SkydiveSize(
+    val width: Double,
+    val height: Double,
+)
+
+data class SkydiveCommandStyle(
+    val fill: String? = null,
+    val stroke: String? = null,
+    val color: String? = null,
+    val width: Double? = null,
+    val textStyle: String? = null,
+)
+
 sealed class SkydiveCommand {
     data class Move(val x: SkydiveCoord, val y: SkydiveCoord) : SkydiveCommand()
     data class Click(val button: String?, val x: SkydiveCoord?, val y: SkydiveCoord?) : SkydiveCommand()
@@ -272,6 +310,81 @@ sealed class SkydiveCommand {
     data class Gesture(val name: String) : SkydiveCommand()
     data class LaunchApp(val app: String) : SkydiveCommand()
     data class TapText(val text: String) : SkydiveCommand()
+
+    // Drawing & screen annotation commands (opendyv-protocol)
+    data class DrawRect(
+        val kind: String,
+        val id: String?,
+        val origin: SkydivePoint,
+        val to: SkydivePoint?,
+        val size: SkydiveSize?,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawCircle(
+        val id: String?,
+        val center: SkydivePoint,
+        val radius: Double,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawArc(
+        val id: String?,
+        val center: SkydivePoint,
+        val radius: Double,
+        val startDegrees: Double,
+        val endDegrees: Double,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawLine(
+        val id: String?,
+        val from: SkydivePoint,
+        val to: SkydivePoint,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawPolyline(
+        val id: String?,
+        val points: List<SkydivePoint>,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawPlatter(
+        val id: String?,
+        val at: SkydivePoint,
+        val size: SkydiveSize?,
+        val text: String?,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawLabel(
+        val id: String?,
+        val at: SkydivePoint,
+        val text: String,
+        val style: SkydiveCommandStyle = SkydiveCommandStyle(),
+    ) : SkydiveCommand()
+
+    data class DrawInk(
+        val id: String?,
+        val tool: String,
+        val gesture: String,
+        val color: String?,
+        val size: Double?,
+        val points: List<SkydivePoint>,
+        val text: String?,
+    ) : SkydiveCommand()
+
+    data object ClearAnnotations : SkydiveCommand()
+
+    // Interactive control & task lifecycle commands
+    data class Confirm(val text: String?) : SkydiveCommand()
+    data object CancelConfirmation : SkydiveCommand()
+    data object Hangup : SkydiveCommand()
+    data class TaskActivate(val taskId: String?, val title: String?) : SkydiveCommand()
+    data class TaskFinish(val taskId: String?, val title: String?) : SkydiveCommand()
+    data class TaskDismiss(val taskId: String?, val title: String?) : SkydiveCommand()
+
     data class Unknown(val rawType: String) : SkydiveCommand()
 }
 
@@ -282,19 +395,32 @@ data class SkydiveCommandUpdate(
     val command: SkydiveCommand,
 )
 
+data class SkydivePreviewUpdate(
+    val op: String,
+    val commandId: String,
+    val commandType: String? = null,
+    val preview: String? = null,
+    val appendText: String? = null,
+    val appendPoints: List<SkydivePoint> = emptyList(),
+    val field: String? = null,
+)
+
 sealed class SkydiveServerEvent {
     data class SessionCreated(val sessionId: String?, val rawJson: String) : SkydiveServerEvent()
     data object InputAccepted : SkydiveServerEvent()
     data class ComputerCommands(
         val batchSeq: Long?,
         val updates: List<SkydiveCommandUpdate>,
+        val previewUpdates: List<SkydivePreviewUpdate> = emptyList(),
     ) : SkydiveServerEvent()
 
+    data class ComputerLabelUpdated(val labelId: String?, val title: String?) : SkydiveServerEvent()
+    data object AudioClear : SkydiveServerEvent()
     data object SafetyStarted : SkydiveServerEvent()
-    data object SafetyFinished : SkydiveServerEvent()
+    data class SafetyFinished(val outcome: String? = null, val explanation: String? = null) : SkydiveServerEvent()
     data object TelemetryReport : SkydiveServerEvent()
     data class Error(val code: String?, val message: String?) : SkydiveServerEvent()
-    data object Closed : SkydiveServerEvent()
+    data class SessionClosed(val reason: String? = null, val message: String? = null) : SkydiveServerEvent()
     data class Other(val eventType: String) : SkydiveServerEvent()
 }
 
@@ -330,17 +456,34 @@ object SkydiveEvents {
             }
             "input.accepted" -> SkydiveServerEvent.InputAccepted
             "computer.commands" -> parseComputerCommands(root)
+            "computer.label.updated" -> SkydiveServerEvent.ComputerLabelUpdated(
+                labelId = asStringOrNumber(root["label_id"]),
+                title = root["title"] as? String,
+            )
+            "audio_clear" -> SkydiveServerEvent.AudioClear
             "computer.safety.started" -> SkydiveServerEvent.SafetyStarted
-            "computer.safety.finished" -> SkydiveServerEvent.SafetyFinished
-            "telemetry.report" -> SkydiveServerEvent.TelemetryReport
+            "computer.safety.finished" -> SkydiveServerEvent.SafetyFinished(
+                outcome = root["outcome"] as? String,
+                explanation = root["explanation"] as? String,
+            )
+            "telemetry.report", "telemetry.frame" -> SkydiveServerEvent.TelemetryReport
             "error" -> {
-                val errObj = (root["error"] as? Map<*, *>) ?: root
-                SkydiveServerEvent.Error(
-                    code = errObj["code"] as? String,
-                    message = errObj["message"] as? String,
-                )
+                val nested = root["error"] as? Map<*, *>
+                val code = (root["code"] as? String) ?: (nested?.get("code") as? String)
+                val baseMsg = (root["message"] as? String) ?: (nested?.get("message") as? String)
+                val param = ((root["param"] as? String) ?: (nested?.get("param") as? String))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val message = if (param != null) {
+                    if (!baseMsg.isNullOrEmpty()) "$baseMsg (param: $param)" else "param: $param"
+                } else {
+                    baseMsg
+                }
+                SkydiveServerEvent.Error(code = code, message = message)
             }
-            "closed" -> SkydiveServerEvent.Closed
+            "session.closed", "closed" -> SkydiveServerEvent.SessionClosed(
+                reason = root["reason"] as? String,
+                message = root["message"] as? String,
+            )
             else -> SkydiveServerEvent.Other(type)
         }
     }
@@ -355,6 +498,10 @@ object SkydiveEvents {
         )
         return Json.write(payload)
     }
+
+    fun buildAnnotationsClear(): String = Json.write(linkedMapOf<String, Any?>("type" to "annotations.clear"))
+
+    fun buildAudioClear(): String = Json.write(linkedMapOf<String, Any?>("type" to "audio_clear"))
 
     fun buildCommandResults(results: List<SkydiveCommandResult>): String {
         val items = results.map { r ->
@@ -408,6 +555,21 @@ object SkydiveEvents {
         is SkydiveCommand.Gesture -> "gesture(${cmd.name})"
         is SkydiveCommand.LaunchApp -> "launch_app(${cmd.app})"
         is SkydiveCommand.TapText -> "tap_text(${cmd.text.take(24)})"
+        is SkydiveCommand.DrawRect -> "${cmd.kind}(${formatPoint(cmd.origin)})"
+        is SkydiveCommand.DrawCircle -> "circle(${formatPoint(cmd.center)}, r=${formatNum(cmd.radius)})"
+        is SkydiveCommand.DrawArc -> "arc(${formatPoint(cmd.center)}, r=${formatNum(cmd.radius)})"
+        is SkydiveCommand.DrawLine -> "line(${formatPoint(cmd.from)}->${formatPoint(cmd.to)})"
+        is SkydiveCommand.DrawPolyline -> "polyline(pts=${cmd.points.size})"
+        is SkydiveCommand.DrawPlatter -> "platter(${cmd.text?.take(20) ?: formatPoint(cmd.at)})"
+        is SkydiveCommand.DrawLabel -> "label(${cmd.text.take(24)})"
+        is SkydiveCommand.DrawInk -> "ink(${cmd.tool}/${cmd.gesture}, pts=${cmd.points.size})"
+        SkydiveCommand.ClearAnnotations -> "annotations.clear"
+        is SkydiveCommand.Confirm -> "confirm(${cmd.text?.take(24) ?: ""})"
+        SkydiveCommand.CancelConfirmation -> "confirm.cancel"
+        SkydiveCommand.Hangup -> "hangup"
+        is SkydiveCommand.TaskActivate -> "task.activate(${cmd.title?.take(24) ?: cmd.taskId.orEmpty()})"
+        is SkydiveCommand.TaskFinish -> "task.finish(${cmd.title?.take(24) ?: cmd.taskId.orEmpty()})"
+        is SkydiveCommand.TaskDismiss -> "task.dismiss(${cmd.title?.take(24) ?: cmd.taskId.orEmpty()})"
         is SkydiveCommand.Unknown -> "unknown(${cmd.rawType})"
     }
 
@@ -428,6 +590,21 @@ object SkydiveEvents {
         is SkydiveCommand.Gesture -> "computer.gesture"
         is SkydiveCommand.LaunchApp -> "computer.launch_app"
         is SkydiveCommand.TapText -> "computer.tap_text"
+        is SkydiveCommand.DrawRect -> "computer.${cmd.kind}"
+        is SkydiveCommand.DrawCircle -> "computer.circle"
+        is SkydiveCommand.DrawArc -> "computer.arc"
+        is SkydiveCommand.DrawLine -> "computer.line"
+        is SkydiveCommand.DrawPolyline -> "computer.polyline"
+        is SkydiveCommand.DrawPlatter -> "computer.platter"
+        is SkydiveCommand.DrawLabel -> "computer.label"
+        is SkydiveCommand.DrawInk -> "computer.ink"
+        SkydiveCommand.ClearAnnotations -> "computer.annotations.clear"
+        is SkydiveCommand.Confirm -> "computer.confirm"
+        SkydiveCommand.CancelConfirmation -> "computer.confirm.cancel"
+        SkydiveCommand.Hangup -> "computer.hangup"
+        is SkydiveCommand.TaskActivate -> "computer.task.activate"
+        is SkydiveCommand.TaskFinish -> "computer.task.finish"
+        is SkydiveCommand.TaskDismiss -> "computer.task.dismiss"
         is SkydiveCommand.Unknown -> cmd.rawType.ifBlank { "computer.unknown" }
     }
 
@@ -440,15 +617,42 @@ object SkydiveEvents {
         val batchSeq = asLong(root["batch_seq"])
         val rawUpdates = root["updates"] as? List<*> ?: emptyList<Any?>()
         val parsedUpdates = ArrayList<SkydiveCommandUpdate>(rawUpdates.size)
+        val previewUpdates = ArrayList<SkydivePreviewUpdate>()
         for (entry in rawUpdates) {
             val item = entry as? Map<*, *> ?: continue
-            val op = (item["op"] as? String)?.trim().orEmpty()
-            // Preview ops must never execute or receive an ACK, even when carrying a command payload.
-            if (op in PREVIEW_OPS) continue
+            val op = (item["op"] as? String)?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val commandId = (item["command_id"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (item["id"] as? String)?.takeIf { it.isNotBlank() }
+                ?: continue
+
+            // Iron rule: preview ops (begin/delta/cancelled/cancel) NEVER enter `updates`,
+            // never execute input actions, and never receive a `computer.command.results` ACK.
+            if (op in PREVIEW_OPS) {
+                val cmdMap = item["command"] as? Map<*, *>
+                val commandType = (item["command_type"] as? String)
+                    ?: (cmdMap?.get("type") as? String)
+                val previewText = asStringOrJson(item["preview"])
+                val field = item["field"] as? String
+                val rawAppend = item["append"]
+                var appendText: String? = null
+                var appendPoints: List<SkydivePoint> = emptyList()
+                when (rawAppend) {
+                    is String -> appendText = rawAppend
+                    is List<*> -> appendPoints = parsePointList(rawAppend)
+                }
+                previewUpdates += SkydivePreviewUpdate(
+                    op = op,
+                    commandId = commandId,
+                    commandType = commandType,
+                    preview = previewText,
+                    appendText = appendText,
+                    appendPoints = appendPoints,
+                    field = field,
+                )
+                continue
+            }
             if (op.isNotEmpty() && op != "ready") continue
 
-            val commandId = item["command_id"] as? String
-            if (commandId.isNullOrBlank()) continue
             val cmdMap = item["command"] as? Map<*, *> ?: continue
             val ntpMs = asLong(item["input_video_capture_ntp_ms"])
             parsedUpdates += SkydiveCommandUpdate(
@@ -458,78 +662,295 @@ object SkydiveEvents {
                 command = parseCommand(cmdMap),
             )
         }
-        return SkydiveServerEvent.ComputerCommands(batchSeq = batchSeq, updates = parsedUpdates)
+        return SkydiveServerEvent.ComputerCommands(
+            batchSeq = batchSeq,
+            updates = parsedUpdates,
+            previewUpdates = previewUpdates,
+        )
     }
 
     private fun parseCommand(cmd: Map<*, *>): SkydiveCommand {
         val rawType = (cmd["type"] as? String)?.trim().orEmpty()
-        return when (rawType) {
-            "computer.move" -> SkydiveCommand.Move(
+        val kind = rawType.removePrefix("computer.").lowercase(Locale.ROOT)
+        return when (kind) {
+            "move" -> SkydiveCommand.Move(
                 x = parseCoord(cmd["x"]) ?: SkydiveCoord.Scalar(0.0),
                 y = parseCoord(cmd["y"]) ?: SkydiveCoord.Scalar(0.0),
             )
-            "computer.click" -> SkydiveCommand.Click(
+            "click" -> SkydiveCommand.Click(
                 button = cmd["button"] as? String,
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
             )
-            "computer.drag" -> SkydiveCommand.Drag(
+            "drag" -> SkydiveCommand.Drag(
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
             )
-            "computer.release" -> SkydiveCommand.Release
-            "computer.scroll" -> SkydiveCommand.Scroll(
+            "release" -> SkydiveCommand.Release
+            "scroll" -> SkydiveCommand.Scroll(
                 dx = parseCoord(cmd["dx"]),
                 dy = parseCoord(cmd["dy"]),
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
             )
-            "computer.sleep" -> SkydiveCommand.Sleep(ms = asDouble(cmd["ms"]))
-            "computer.press", "computer.key" -> SkydiveCommand.Press(
+            "sleep" -> SkydiveCommand.Sleep(ms = asDouble(cmd["ms"]))
+            "press", "key" -> SkydiveCommand.Press(
                 key = (cmd["key"] as? String) ?: (cmd["name"] as? String),
             )
-            "computer.text", "computer.type" -> SkydiveCommand.Text(
+            "text", "type" -> SkydiveCommand.Text(
                 text = cmd["text"] as? String ?: "",
             )
-            "computer.stop" -> SkydiveCommand.Stop
-            "computer.wait" -> SkydiveCommand.Wait
-            "computer.fling" -> SkydiveCommand.Fling(
+            "stop" -> SkydiveCommand.Stop
+            "wait" -> SkydiveCommand.Wait
+            "fling" -> SkydiveCommand.Fling(
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
                 dx = parseCoord(cmd["dx"]),
                 dy = parseCoord(cmd["dy"]),
                 durationMs = asLong(cmd["duration_ms"]),
             )
-            "computer.pinch" -> SkydiveCommand.Pinch(
+            "pinch" -> SkydiveCommand.Pinch(
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
                 scale = asDouble(cmd["scale"]),
                 span = asDouble(cmd["span"]),
                 durationMs = asLong(cmd["duration_ms"]),
             )
-            "computer.long_press" -> SkydiveCommand.LongPress(
+            "long_press" -> SkydiveCommand.LongPress(
                 x = parseCoord(cmd["x"]),
                 y = parseCoord(cmd["y"]),
                 ms = asLong(cmd["ms"]),
             )
-            "computer.gesture" -> SkydiveCommand.Gesture(
+            "gesture" -> SkydiveCommand.Gesture(
                 name = (cmd["name"] as? String) ?: (cmd["gesture"] as? String) ?: "",
             )
-            "computer.back" -> SkydiveCommand.Gesture("back")
-            "computer.home" -> SkydiveCommand.Gesture("home")
-            "computer.recents" -> SkydiveCommand.Gesture("recents")
-            "computer.notifications" -> SkydiveCommand.Gesture("notifications")
-            "computer.launch_app", "computer.open_app" -> SkydiveCommand.LaunchApp(
+            "back" -> SkydiveCommand.Gesture("back")
+            "home" -> SkydiveCommand.Gesture("home")
+            "recents" -> SkydiveCommand.Gesture("recents")
+            "notifications" -> SkydiveCommand.Gesture("notifications")
+            "launch_app", "open_app" -> SkydiveCommand.LaunchApp(
                 app = (cmd["app"] as? String)
                     ?: (cmd["package"] as? String)
                     ?: (cmd["name"] as? String)
                     ?: "",
             )
-            "computer.tap_text", "computer.click_text" -> SkydiveCommand.TapText(
+            "tap_text", "click_text" -> SkydiveCommand.TapText(
                 text = cmd["text"] as? String ?: "",
+            )
+
+            // Drawing & annotation commands
+            "box", "rect", "fill" -> {
+                val origin = parsePoint(cmd["origin"])
+                    ?: parsePoint(cmd["from"])
+                    ?: parsePoint(cmd["at"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                    ?: SkydivePoint(0.0, 0.0)
+                SkydiveCommand.DrawRect(
+                    kind = kind,
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    origin = origin,
+                    to = parsePoint(cmd["to"]),
+                    size = parseSize(cmd["size"]),
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "circle" -> {
+                val center = parsePoint(cmd["center"])
+                    ?: parsePoint(cmd["at"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                    ?: SkydivePoint(0.0, 0.0)
+                SkydiveCommand.DrawCircle(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    center = center,
+                    radius = asDouble(cmd["radius"]) ?: 32.0,
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "arc" -> {
+                val center = parsePoint(cmd["center"])
+                    ?: parsePoint(cmd["at"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                    ?: SkydivePoint(0.0, 0.0)
+                SkydiveCommand.DrawArc(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    center = center,
+                    radius = asDouble(cmd["radius"]) ?: 32.0,
+                    startDegrees = asDouble(cmd["start_degrees"]) ?: 0.0,
+                    endDegrees = asDouble(cmd["end_degrees"]) ?: (asDouble(cmd["degrees"]) ?: 180.0),
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "line" -> {
+                val from = parsePoint(cmd["from"]) ?: parsePoint(cmd["origin"]) ?: SkydivePoint(0.0, 0.0)
+                val to = parsePoint(cmd["to"]) ?: parsePoint(cmd["at"]) ?: from
+                SkydiveCommand.DrawLine(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    from = from,
+                    to = to,
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "polyline" -> SkydiveCommand.DrawPolyline(
+                id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                points = parsePointList(cmd["points"] as? List<*>),
+                style = parseStyle(cmd["style"]),
+            )
+            "platter" -> {
+                val at = parsePoint(cmd["at"])
+                    ?: parsePoint(cmd["origin"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                    ?: SkydivePoint(0.5, 0.5)
+                SkydiveCommand.DrawPlatter(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    at = at,
+                    size = parseSize(cmd["size"]),
+                    text = (cmd["text"] as? String) ?: (cmd["title"] as? String),
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "label" -> {
+                val at = parsePoint(cmd["at"])
+                    ?: parsePoint(cmd["origin"])
+                    ?: pointFromXY(cmd["x"], cmd["y"])
+                    ?: SkydivePoint(40.0, 40.0)
+                val text = (cmd["text"] as? String) ?: (cmd["title"] as? String) ?: ""
+                SkydiveCommand.DrawLabel(
+                    id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+                    at = at,
+                    text = text,
+                    style = parseStyle(cmd["style"]),
+                )
+            }
+            "ink" -> parseInkCommand(cmd)
+            "annotations.clear", "clear" -> SkydiveCommand.ClearAnnotations
+
+            // Interactive control & task lifecycle commands
+            "confirm" -> SkydiveCommand.Confirm(
+                text = (cmd["text"] as? String)
+                    ?: (cmd["title"] as? String)
+                    ?: (cmd["prompt"] as? String),
+            )
+            "confirm.cancel" -> SkydiveCommand.CancelConfirmation
+            "hangup" -> SkydiveCommand.Hangup
+            "task.activate" -> SkydiveCommand.TaskActivate(
+                taskId = asStringOrNumber(cmd["task_id"]),
+                title = (cmd["title"] as? String) ?: (cmd["text"] as? String),
+            )
+            "task.finish" -> SkydiveCommand.TaskFinish(
+                taskId = asStringOrNumber(cmd["task_id"]),
+                title = (cmd["title"] as? String) ?: (cmd["text"] as? String),
+            )
+            "task.dismiss" -> SkydiveCommand.TaskDismiss(
+                taskId = asStringOrNumber(cmd["task_id"]),
+                title = (cmd["title"] as? String) ?: (cmd["text"] as? String),
             )
             else -> SkydiveCommand.Unknown(rawType)
         }
+    }
+
+    private fun parseInkCommand(cmd: Map<*, *>): SkydiveCommand.DrawInk {
+        val nested = cmd["ink"] as? Map<*, *>
+        val src = nested ?: cmd
+        val tool = ((src["tool"] as? String) ?: (cmd["tool"] as? String) ?: "pen")
+            .trim().lowercase(Locale.ROOT)
+        val gesture = ((src["gesture"] as? String) ?: (cmd["gesture"] as? String) ?: "stroke")
+            .trim().lowercase(Locale.ROOT)
+        val color = (src["color"] as? String) ?: (cmd["color"] as? String)
+        val size = asDouble(src["size"]) ?: asDouble(cmd["size"])
+        val points = parsePointList((src["points"] as? List<*>) ?: (cmd["points"] as? List<*>))
+        val text = (src["text"] as? String) ?: (cmd["text"] as? String)
+        return SkydiveCommand.DrawInk(
+            id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
+            tool = tool,
+            gesture = gesture,
+            color = color,
+            size = size,
+            points = points,
+            text = text,
+        )
+    }
+
+    internal fun parsePoint(raw: Any?): SkydivePoint? = when (raw) {
+        null -> null
+        is List<*> -> {
+            if (raw.size >= 2) {
+                val x = asDouble(raw[0])
+                val y = asDouble(raw[1])
+                if (x != null && y != null) SkydivePoint(x, y) else null
+            } else null
+        }
+        is Map<*, *> -> {
+            val direct = pointFromXY(raw["x"], raw["y"])
+            if (direct != null) {
+                direct
+            } else {
+                parsePoint(raw["at"])
+                    ?: parsePoint(raw["point"])
+                    ?: parsePoint(raw["origin"])
+                    ?: parsePoint(raw["center"])
+            }
+        }
+        is String -> {
+            val idx = raw.indexOf(',')
+            if (idx <= 0 || idx >= raw.lastIndex) {
+                null
+            } else {
+                val x = raw.substring(0, idx).trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+                val y = raw.substring(idx + 1).trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+                if (x != null && y != null) SkydivePoint(x, y) else null
+            }
+        }
+        else -> null
+    }
+
+    private fun parsePointList(raw: List<*>?): List<SkydivePoint> {
+        if (raw.isNullOrEmpty()) return emptyList()
+        val out = ArrayList<SkydivePoint>(raw.size)
+        for (item in raw) {
+            parsePoint(item)?.let { out += it }
+        }
+        return out
+    }
+
+    private fun pointFromXY(rawX: Any?, rawY: Any?): SkydivePoint? {
+        val x = extractScalarDouble(rawX) ?: return null
+        val y = extractScalarDouble(rawY) ?: return null
+        return SkydivePoint(x, y)
+    }
+
+    private fun extractScalarDouble(raw: Any?): Double? = when (raw) {
+        is Number -> raw.toDouble().takeIf { it.isFinite() }
+        is Map<*, *> -> asDouble(raw["absolute"]) ?: asDouble(raw["relative"])
+        else -> null
+    }
+
+    private fun parseSize(raw: Any?): SkydiveSize? = when (raw) {
+        null -> null
+        is Number -> raw.toDouble().takeIf { it.isFinite() && it > 0.0 }?.let { SkydiveSize(it, it) }
+        is List<*> -> {
+            if (raw.size >= 2) {
+                val w = asDouble(raw[0])
+                val h = asDouble(raw[1])
+                if (w != null && h != null) SkydiveSize(w, h) else null
+            } else null
+        }
+        is Map<*, *> -> {
+            val w = asDouble(raw["width"]) ?: asDouble(raw["w"]) ?: asDouble(raw["x"])
+            val h = asDouble(raw["height"]) ?: asDouble(raw["h"]) ?: asDouble(raw["y"])
+            if (w != null && h != null) SkydiveSize(w, h) else null
+        }
+        else -> null
+    }
+
+    private fun parseStyle(raw: Any?): SkydiveCommandStyle {
+        val map = raw as? Map<*, *> ?: return SkydiveCommandStyle()
+        return SkydiveCommandStyle(
+            fill = asStringOrJson(map["fill"]),
+            stroke = asStringOrJson(map["stroke"]),
+            color = asStringOrJson(map["color"]),
+            width = asDouble(map["width"]),
+            textStyle = asStringOrJson(map["text_style"]),
+        )
     }
 
     private fun parseCoord(raw: Any?): SkydiveCoord? = when (raw) {
@@ -556,11 +977,26 @@ object SkydiveEvents {
         else -> null
     }
 
+    private fun asStringOrNumber(raw: Any?): String? = when (raw) {
+        null -> null
+        is String -> raw
+        is Number -> raw.toString()
+        else -> null
+    }
+
+    private fun asStringOrJson(raw: Any?): String? = when (raw) {
+        null -> null
+        is String -> raw
+        else -> runCatching { Json.write(raw) }.getOrNull() ?: raw.toString()
+    }
+
     private fun formatCoord(coord: SkydiveCoord): String = when (coord) {
         is SkydiveCoord.Absolute -> formatNum(coord.value)
         is SkydiveCoord.Relative -> if (coord.value >= 0) "+${formatNum(coord.value)}" else formatNum(coord.value)
         is SkydiveCoord.Scalar -> formatNum(coord.value)
     }
+
+    private fun formatPoint(pt: SkydivePoint): String = "${formatNum(pt.x)},${formatNum(pt.y)}"
 
     private fun formatOptionalPair(x: SkydiveCoord?, y: SkydiveCoord?): String = when {
         x != null && y != null -> "${formatCoord(x)}, ${formatCoord(y)}"

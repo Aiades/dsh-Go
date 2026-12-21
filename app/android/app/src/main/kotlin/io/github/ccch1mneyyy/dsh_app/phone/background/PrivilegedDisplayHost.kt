@@ -131,6 +131,7 @@ internal class PrivilegedDisplayHost(private val context: Context) {
             Proto.OP_SKYDIVE_INJECT,
             Proto.OP_SKYDIVE_LAUNCH,
             Proto.OP_SKYDIVE_REQUEST_IDR,
+            Proto.OP_SKYDIVE_SET_BITRATE,
             Proto.OP_SKYDIVE_HANDOFF,
             Proto.OP_SKYDIVE_STATUS,
         )

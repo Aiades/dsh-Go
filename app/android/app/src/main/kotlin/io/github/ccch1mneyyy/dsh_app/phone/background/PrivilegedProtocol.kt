@@ -266,6 +266,7 @@ object Proto {
     const val OP_SKYDIVE_INJECT = "skydiveInject"
     const val OP_SKYDIVE_LAUNCH = "skydiveLaunch"
     const val OP_SKYDIVE_REQUEST_IDR = "skydiveRequestIdr"
+    const val OP_SKYDIVE_SET_BITRATE = "skydiveSetBitrate"
     const val OP_SKYDIVE_HANDOFF = "skydiveHandoff"
     const val OP_SKYDIVE_STATUS = "skydiveStatus"
     const val SKYDIVE_MODE = "skydiveMode"

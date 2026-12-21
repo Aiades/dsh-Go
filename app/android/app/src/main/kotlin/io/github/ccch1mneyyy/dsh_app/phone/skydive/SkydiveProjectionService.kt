@@ -331,6 +331,16 @@ class SkydiveProjectionService : Service() {
         }
     }
 
+    private fun updateVideoBitrate(bps: Int) {
+        val codec = encoder ?: return
+        val clamped = bps.coerceIn(300_000, 12_000_000)
+        runCatching {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+            })
+        }
+    }
+
     private fun releaseMediaResources() {
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
@@ -509,6 +519,10 @@ class SkydiveProjectionService : Service() {
 
         fun requestIdr() {
             instance?.requestSyncFrame()
+        }
+
+        fun setVideoBitrate(bps: Int) {
+            instance?.updateVideoBitrate(bps)
         }
 
         fun stop(context: Context) {
