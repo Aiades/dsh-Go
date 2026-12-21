@@ -104,13 +104,17 @@ internal class SkydiveStreamSession(private val context: Context) {
             .invoke(null, binder)
     }
     private val keyguardLockedQuery by lazy { windowManagerType.getMethod("isKeyguardLocked") }
-    private val setDisplayIdMethod by lazy {
-        InputEvent::class.java.getDeclaredMethod("setDisplayId", Int::class.javaPrimitiveType)
-            .apply { isAccessible = true }
-    }
+    private val setDisplayIdMethod by lazy { resolveSetDisplayIdMethod() }
     private val injectInputEventMethod by lazy {
         InputManager::class.java.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
     }
+
+    // Runs in the shell/root privileged process (Shizuku UserService or app_process),
+    // which the app hidden-API policy that lint models does not apply to.
+    @SuppressLint("BlockedPrivateApi")
+    private fun resolveSetDisplayIdMethod() =
+        InputEvent::class.java.getDeclaredMethod("setDisplayId", Int::class.javaPrimitiveType)
+            .apply { isAccessible = true }
 
     @Volatile private var clipboardCache: Any? = null
 
