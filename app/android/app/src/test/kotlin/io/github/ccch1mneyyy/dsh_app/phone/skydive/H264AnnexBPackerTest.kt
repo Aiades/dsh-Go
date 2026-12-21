@@ -115,4 +115,55 @@ class H264AnnexBPackerTest {
         assertEquals(org.webrtc.VideoEncoder.ScalingSettings.OFF, encoder!!.scalingSettings)
         assertEquals("SkydivePassthroughH264", encoder.implementationName)
     }
+
+    @Test fun pollMatchingFrameDropsFrameDropperSkippedPacketsAndAlignsTimestamps() {
+        val factory = PassthroughH264EncoderFactory {}
+        val idr1 = PackedFrame(concat(sc4, sps, sc4, pps, sc4, idr), isKeyFrame = true, width = 480, height = 1056)
+        val p2 = PackedFrame(concat(sc4, pSlice, byteArrayOf(2)), isKeyFrame = false, width = 480, height = 1056)
+        val p3 = PackedFrame(concat(sc4, pSlice, byteArrayOf(3)), isKeyFrame = false, width = 480, height = 1056)
+        val p4 = PackedFrame(concat(sc4, pSlice, byteArrayOf(4)), isKeyFrame = false, width = 480, height = 1056)
+
+        factory.enqueueFrame(idr1, 10_000_000L) // 10_000 us
+        factory.enqueueFrame(p2, 20_000_000L)   // 20_000 us (dropped by FrameDropper)
+        factory.enqueueFrame(p3, 30_000_000L)   // 30_000 us (dropped by FrameDropper)
+        factory.enqueueFrame(p4, 40_000_000L)   // 40_000 us
+
+        // Frame 1 encoded normally (sub-microsecond rounding tolerated via / 1000L).
+        assertEquals(idr1, factory.pollMatchingFrame(10_000_500L, keyFrameRequested = false))
+
+        // FrameDropper skipped 20ms and 30ms trigger frames; encode() receives 40ms directly.
+        assertEquals(p4, factory.pollMatchingFrame(40_000_000L, keyFrameRequested = false))
+
+        // Queue is now empty; stale or missing frame yields null (NO_OUTPUT).
+        assertNull(factory.pollMatchingFrame(50_000_000L, keyFrameRequested = false))
+
+        // If an older trigger frame arrives after its packet was evicted, do NOT consume newer packet.
+        factory.enqueueFrame(p4, 80_000_000L)
+        assertNull(factory.pollMatchingFrame(70_000_000L, keyFrameRequested = false))
+        assertEquals(p4, factory.pollMatchingFrame(80_000_000L, keyFrameRequested = false))
+    }
+
+    @Test fun pollMatchingFramePrefersLatestQueuedIdrOrFallsBackToLastIdrOnKeyRequest() {
+        val factory = PassthroughH264EncoderFactory {}
+        val idr1 = PackedFrame(concat(sc4, sps, sc4, pps, sc4, idr, byteArrayOf(1)), isKeyFrame = true, width = 480, height = 1056)
+        val p2 = PackedFrame(concat(sc4, pSlice, byteArrayOf(2)), isKeyFrame = false, width = 480, height = 1056)
+        val idr3 = PackedFrame(concat(sc4, sps, sc4, pps, sc4, idr, byteArrayOf(3)), isKeyFrame = true, width = 480, height = 1056)
+        val p4 = PackedFrame(concat(sc4, pSlice, byteArrayOf(4)), isKeyFrame = false, width = 480, height = 1056)
+
+        // PLI arrives with both P-frame and a newer IDR queued: consumes up through latest IDR.
+        factory.enqueueFrame(idr1, 10_000_000L)
+        assertEquals(idr1, factory.pollMatchingFrame(10_000_000L, keyFrameRequested = false))
+
+        factory.enqueueFrame(p2, 20_000_000L)
+        factory.enqueueFrame(idr3, 30_000_000L)
+        assertEquals(idr3, factory.pollMatchingFrame(20_000_000L, keyFrameRequested = true))
+
+        // PLI arrives when only a P-frame is queued: consumes P-frame and falls back to lastIdr (idr3).
+        factory.enqueueFrame(p4, 40_000_000L)
+        assertEquals(idr3, factory.pollMatchingFrame(40_000_000L, keyFrameRequested = true))
+        assertNull(factory.pollMatchingFrame(40_000_000L, keyFrameRequested = false))
+
+        factory.releaseResources()
+        assertNull(factory.pollMatchingFrame(50_000_000L, keyFrameRequested = true))
+    }
 }

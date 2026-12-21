@@ -96,6 +96,14 @@ final phoneOperatorBridgeProvider = Provider<void>((ref) {
   });
 });
 
+const _skydivePreExecutionFallbackCodes = <String>{
+  'missing_plugin',
+  'privileged_unavailable',
+  'not_signed_in',
+  'unauthorized',
+  'forbidden',
+};
+
 /// Runs a phone operator task via the experimental Skydive channel when enabled and signed in.
 /// Returns `null` to fall back seamlessly to the standard [PhoneOperatorBridge] loop.
 Future<Map<String, Object>?> runSkydiveExperimentalOperatorTask(
@@ -118,6 +126,14 @@ Future<Map<String, Object>?> runSkydiveExperimentalOperatorTask(
   }
   if (!ref.mounted || creds == null || cancellation.isCancelled) return null;
 
+  final captureMode = background
+      ? (skydive.nativeStatus.privilegedReady ? SkydiveCaptureMode.backgroundVirtual : skydive.captureMode)
+      : (skydive.captureMode == SkydiveCaptureMode.backgroundVirtual
+            ? (skydive.nativeStatus.privilegedReady
+                  ? SkydiveCaptureMode.mainPrivileged
+                  : SkydiveCaptureMode.mainA11y)
+            : skydive.captureMode);
+
   final channel = ref.read(skydiveChannelProvider);
   final unlink = cancellation.onCancel(() => unawaited(channel.stopSession()));
   try {
@@ -128,7 +144,7 @@ Future<Map<String, Object>?> runSkydiveExperimentalOperatorTask(
       accessToken: creds.accessToken,
       accountId: creds.accountId,
       prompt: prompt,
-      captureMode: skydive.captureMode,
+      captureMode: captureMode,
       speed: skydive.speed,
       reasoning: skydive.reasoning,
       maxDurationSec: maxDurationSec,
@@ -136,6 +152,12 @@ Future<Map<String, Object>?> runSkydiveExperimentalOperatorTask(
       uiContext: skydive.uiContext,
     );
     if (result.errorCode == 'missing_plugin') return null;
+    if (!result.completed &&
+        result.actionsExecuted == 0 &&
+        result.errorCode != null &&
+        _skydivePreExecutionFallbackCodes.contains(result.errorCode)) {
+      return null;
+    }
     return formatSkydiveTaskHandoff(goal: goal, result: result);
   } finally {
     unlink();

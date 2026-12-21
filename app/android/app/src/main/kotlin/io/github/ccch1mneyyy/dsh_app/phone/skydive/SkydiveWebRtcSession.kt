@@ -171,7 +171,9 @@ class SkydiveWebRtcSession(
                 audioTx?.setCodecPreferences(opusCodecs)
             }
 
-            val vSource = pcf.createVideoSource(/* isScreencast = */ true)
+            // alignTimestamps=false preserves our monotonic CLOCK_MONOTONIC timestamps verbatim
+            // so PassthroughH264Encoder can match each VideoFrame to its queued Annex-B packet.
+            val vSource = pcf.createVideoSource(/* isScreencast = */ true, /* alignTimestamps = */ false)
             val vTrack = pcf.createVideoTrack(VIDEO_TRACK_ID, vSource)
             videoSource = vSource
             videoTrack = vTrack
@@ -303,46 +305,73 @@ class SkydiveWebRtcSession(
         if (!closed.compareAndSet(false, true)) return
         connected.set(false)
         iceGatheringLatch.countDown()
-        stopKeepalive()
+
+        var keepaliveToStop: ScheduledExecutorService? = null
+        var dcToClose: DataChannel? = null
+        var pcToClose: PeerConnection? = null
+        var vTrack: VideoTrack? = null
+        var vSource: VideoSource? = null
+        var aTrack: AudioTrack? = null
+        var aSource: AudioSource? = null
+        var encFactory: PassthroughH264EncoderFactory? = null
+        var adm: JavaAudioDeviceModule? = null
+        var pcFactory: PeerConnectionFactory? = null
 
         synchronized(emitLock) {
-            dataChannel?.let { dc ->
-                runCatching { dc.unregisterObserver() }
-                runCatching { dc.close() }
-                runCatching { dc.dispose() }
-            }
+            keepaliveToStop = keepaliveExecutor
+            keepaliveExecutor = null
+
+            dcToClose = dataChannel
             dataChannel = null
 
-            peerConnection?.let { pc ->
-                runCatching { pc.close() }
-                runCatching { pc.dispose() }
-            }
+            pcToClose = peerConnection
             peerConnection = null
 
-            videoTrack?.let { runCatching { it.dispose() } }
+            vTrack = videoTrack
             videoTrack = null
 
-            videoSource?.let { runCatching { it.dispose() } }
+            vSource = videoSource
             videoSource = null
 
-            audioTrack?.let { runCatching { it.dispose() } }
+            aTrack = audioTrack
             audioTrack = null
 
-            audioSource?.let { runCatching { it.dispose() } }
+            aSource = audioSource
             audioSource = null
 
-            encoderFactory?.let { runCatching { it.releaseResources() } }
+            encFactory = encoderFactory
             encoderFactory = null
 
-            audioDeviceModule?.let { runCatching { it.release() } }
+            adm = audioDeviceModule
             audioDeviceModule = null
 
-            factory?.let { runCatching { it.dispose() } }
+            pcFactory = factory
             factory = null
 
             latestFrame.set(null)
             packer.reset()
         }
+
+        // Dispose native libwebrtc objects outside emitLock so signaling_thread callbacks
+        // (onConnectionChange / onStateChange -> onTransportConnected) cannot ABBA-deadlock.
+        runCatching { keepaliveToStop?.shutdownNow() }
+
+        dcToClose?.let { dc ->
+            runCatching { dc.unregisterObserver() }
+            runCatching { dc.close() }
+            runCatching { dc.dispose() }
+        }
+        pcToClose?.let { pc ->
+            runCatching { pc.close() }
+            runCatching { pc.dispose() }
+        }
+        vTrack?.let { runCatching { it.dispose() } }
+        vSource?.let { runCatching { it.dispose() } }
+        aTrack?.let { runCatching { it.dispose() } }
+        aSource?.let { runCatching { it.dispose() } }
+        encFactory?.let { runCatching { it.releaseResources() } }
+        adm?.let { runCatching { it.release() } }
+        pcFactory?.let { runCatching { it.dispose() } }
     }
 
     private fun emitPackedFrame(packed: PackedFrame) {
@@ -421,8 +450,11 @@ class SkydiveWebRtcSession(
     }
 
     private fun stopKeepalive() {
-        val exec = keepaliveExecutor
-        keepaliveExecutor = null
+        val exec = synchronized(emitLock) {
+            val current = keepaliveExecutor
+            keepaliveExecutor = null
+            current
+        }
         exec?.shutdownNow()
     }
 

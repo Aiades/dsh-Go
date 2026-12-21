@@ -588,7 +588,7 @@ class SkydiveController(
 
     private fun setupBackgroundVirtual(session: ActiveSession, initialPkg: String?) {
         val bg = BackgroundControl.get(appContext)
-        val borrow = bg.borrowForSkydive()
+        val borrow = bg.borrowForSkydive(allowSharedChannel = true)
             ?: throw SessionStartException("privileged_unavailable", "特权后台通道未就绪（请先在「不打扰模式」连接 Shizuku/ADB/Root）")
         session.borrowRef.set(borrow)
 
@@ -627,7 +627,7 @@ class SkydiveController(
 
     private fun setupMainPrivileged(session: ActiveSession, initialPkg: String?) {
         val bg = BackgroundControl.get(appContext)
-        val borrow = bg.borrowForSkydive()
+        val borrow = bg.borrowForSkydive(allowSharedChannel = true)
             ?: throw SessionStartException("privileged_unavailable", "特权通道未就绪（请先在「不打扰模式」连接 Shizuku/ADB/Root）")
         session.borrowRef.set(borrow)
 
@@ -985,10 +985,12 @@ class SkydiveController(
         val results = ArrayList<SkydiveCommandResult>(executable.size)
         var sawStop = false
 
-        // Refresh live environment once before the batch.
+        // Refresh live environment once before the batch, and re-sample before any subsequent
+        // action that follows a navigation/input/delay action within the same batch.
         val envSample = sampleEnvironment(session)
         var locked = envSample.first
         var topPkg = envSample.second
+        var needsEnvResample = false
 
         for (update in executable) {
             if (session.stopping.get()) return
@@ -1025,6 +1027,14 @@ class SkydiveController(
                 }
                 if (act is ResolvedAction.NoOp) continue
 
+                if (needsEnvResample) {
+                    val fresh = sampleEnvironment(session)
+                    locked = fresh.first
+                    topPkg = fresh.second
+                    session.topPackage = topPkg
+                    needsEnvResample = false
+                }
+
                 // Pre-action safety check.
                 val safetyVerdict = checkActionSafety(session, act, locked, topPkg)
                 if (safetyVerdict is SkydiveSafetyGuard.Verdict.Block) {
@@ -1055,6 +1065,9 @@ class SkydiveController(
                 execResult.topPackage?.let {
                     topPkg = it
                     session.topPackage = it
+                }
+                if (shouldResampleEnvironmentAfter(act)) {
+                    needsEnvResample = true
                 }
             }
 
@@ -1098,6 +1111,20 @@ class SkydiveController(
                 errorMessage = null,
             )
         }
+    }
+
+    private fun shouldResampleEnvironmentAfter(action: ResolvedAction): Boolean = when (action) {
+        is ResolvedAction.LaunchApp,
+        is ResolvedAction.Tap,
+        is ResolvedAction.LongPress,
+        is ResolvedAction.TapText,
+        is ResolvedAction.TouchUp,
+        is ResolvedAction.Swipe,
+        is ResolvedAction.SystemGesture,
+        is ResolvedAction.Key,
+        is ResolvedAction.Sleep,
+        -> true
+        else -> false
     }
 
     private fun checkActionSafety(

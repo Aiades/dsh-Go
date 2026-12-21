@@ -44,10 +44,12 @@ class SkydiveProjectionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var workerThread: HandlerThread
     private lateinit var worker: Handler
+    private val captureGen = AtomicLong(0)
     private val stopped = AtomicBoolean(false)
     private var foregroundStarted = false
     private var receiverRegistered = false
     private var activeRequestId = 0L
+    private var lastStartId = 0
 
     @Volatile private var boundCapture: PendingCapture? = null
     @Volatile private var projection: MediaProjection? = null
@@ -57,14 +59,14 @@ class SkydiveProjectionService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            teardown("projection_stopped")
+            teardown("projection_stopped", captureGen.get())
         }
     }
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
-                teardown("screen_off")
+                teardown("screen_off", captureGen.get())
             }
         }
     }
@@ -92,27 +94,49 @@ class SkydiveProjectionService : Service() {
         val fps = intent?.getIntExtra(SkydiveProjectionActivity.EXTRA_FPS, 20) ?: 20
         val bitrate = intent?.getIntExtra(SkydiveProjectionActivity.EXTRA_BITRATE, 2_500_000) ?: 2_500_000
 
-        if (stopped.get() || resultCode != Activity.RESULT_OK || resultData == null || !isPendingRequest(requestId)) {
-            onConsentFailed(requestId, "projection_invalid")
-            teardown("projection_invalid")
+        val gen = captureGen.incrementAndGet()
+        lastStartId = startId
+        stopped.set(false)
+        boundCapture?.let { prev ->
+            boundCapture = null
+            prev.complete(ok = false, error = "replaced")
+            prev.notifyStopped("replaced")
+        }
+        activeRequestId = requestId
+        instance = this
+
+        // Always enter foreground before any early return so rapid stop->start reuse or stale
+        // startForegroundService intents never trip ForegroundServiceDidNotStartInTimeException.
+        try {
+            if (!foregroundStarted) {
+                startProjectionForeground()
+            }
+        } catch (_: Exception) {
+            onConsentFailed(requestId, "projection_foreground_failed")
+            teardown("projection_foreground_failed", gen)
             return START_NOT_STICKY
         }
 
-        activeRequestId = requestId
-        instance = this
+        if (resultCode != Activity.RESULT_OK || resultData == null || !isPendingRequest(requestId)) {
+            onConsentFailed(requestId, "projection_invalid")
+            teardown("projection_invalid", gen)
+            return START_NOT_STICKY
+        }
+
         try {
-            startProjectionForeground()
-            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(screenOffReceiver, filter, RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(screenOffReceiver, filter)
+            if (!receiverRegistered) {
+                val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(screenOffReceiver, filter, RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(screenOffReceiver, filter)
+                }
+                receiverRegistered = true
             }
-            receiverRegistered = true
-            worker.post { startCapture(requestId, resultCode, resultData, width, height, fps, bitrate) }
+            worker.post { startCapture(gen, requestId, resultCode, resultData, width, height, fps, bitrate) }
         } catch (_: Exception) {
             onConsentFailed(requestId, "projection_foreground_failed")
-            teardown("projection_foreground_failed")
+            teardown("projection_foreground_failed", gen)
         }
         return START_NOT_STICKY
     }
@@ -151,6 +175,7 @@ class SkydiveProjectionService : Service() {
     }
 
     private fun startCapture(
+        gen: Long,
         requestId: Long,
         resultCode: Int,
         resultData: Intent,
@@ -159,9 +184,11 @@ class SkydiveProjectionService : Service() {
         fps: Int,
         bitrate: Int,
     ) {
+        // Release any leftover media resources if this Service instance was reused after a rapid stop.
+        releaseMediaResources()
         val session = pendingSession?.takeIf { it.requestId == requestId && it.claim() }
-        if (stopped.get() || session == null) {
-            teardown("projection_cancelled")
+        if (stopped.get() || gen != captureGen.get() || session == null) {
+            teardown("projection_cancelled", gen)
             return
         }
         boundCapture = session
@@ -175,16 +202,11 @@ class SkydiveProjectionService : Service() {
 
             val alignedW = (width and 15.inv()).coerceAtLeast(16)
             val alignedH = (height and 15.inv()).coerceAtLeast(16)
-            val codec = createAndConfigureEncoder(alignedW, alignedH, fps, bitrate)
-            encoder = codec
-            val surface = codec.createInputSurface()
-            inputSurface = surface
-
-            codec.setCallback(object : MediaCodec.Callback() {
+            val encCallback = object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(mc: MediaCodec, index: Int) = Unit
                 override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                     try {
-                        if (stopped.get()) return
+                        if (stopped.get() || gen != captureGen.get()) return
                         if (info.size > 0) {
                             val buf = mc.getOutputBuffer(index)
                             if (buf != null) {
@@ -203,10 +225,16 @@ class SkydiveProjectionService : Service() {
                     }
                 }
                 override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                    teardown("encoder_error")
+                    teardown("encoder_error", gen)
                 }
                 override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) = Unit
-            }, worker)
+            }
+
+            // Asynchronous MediaCodec contract requires setCallback() before configure().
+            val codec = createAndConfigureEncoder(alignedW, alignedH, fps, bitrate, encCallback, worker)
+            encoder = codec
+            val surface = codec.createInputSurface()
+            inputSurface = surface
 
             val dpi = resources.configuration.densityDpi.coerceIn(160, 480)
             virtualDisplay = mp.createVirtualDisplay(
@@ -223,11 +251,18 @@ class SkydiveProjectionService : Service() {
             session.complete(ok = true, error = null)
         } catch (e: Exception) {
             session.complete(ok = false, error = "projection_start_failed:${e.javaClass.simpleName}")
-            teardown("projection_start_failed")
+            teardown("projection_start_failed", gen)
         }
     }
 
-    private fun createAndConfigureEncoder(width: Int, height: Int, fps: Int, bitrate: Int): MediaCodec {
+    private fun createAndConfigureEncoder(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrate: Int,
+        callback: MediaCodec.Callback,
+        handler: Handler,
+    ): MediaCodec {
         val attempts = listOf(
             buildFormat(width, height, fps, bitrate, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
                 MediaCodecInfo.CodecProfileLevel.AVCLevel4, 0, prepend = true, realtime = true),
@@ -240,6 +275,7 @@ class SkydiveProjectionService : Service() {
         for (format in attempts) {
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             try {
+                codec.setCallback(callback, handler)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 return codec
             } catch (e: Throwable) {
@@ -288,7 +324,25 @@ class SkydiveProjectionService : Service() {
         }
     }
 
-    private fun teardown(reason: String) {
+    private fun releaseMediaResources() {
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        encoder?.let { mc ->
+            runCatching { mc.stop() }
+            runCatching { mc.release() }
+        }
+        encoder = null
+        runCatching { inputSurface?.release() }
+        inputSurface = null
+        projection?.let { mp ->
+            runCatching { mp.unregisterCallback(projectionCallback) }
+            runCatching { mp.stop() }
+        }
+        projection = null
+    }
+
+    private fun teardown(reason: String, expectedGen: Long = captureGen.get()) {
+        if (expectedGen != captureGen.get()) return
         if (!stopped.compareAndSet(false, true)) return
         if (instance === this) instance = null
         val session = boundCapture ?: pendingSession?.takeIf { it.requestId == activeRequestId }
@@ -300,27 +354,23 @@ class SkydiveProjectionService : Service() {
         session?.notifyStopped(reason)
 
         worker.post {
-            runCatching { virtualDisplay?.release() }
-            virtualDisplay = null
-            encoder?.let { mc ->
-                runCatching { mc.stop() }
-                runCatching { mc.release() }
+            if (captureGen.get() == expectedGen) {
+                releaseMediaResources()
+                main.post {
+                    if (captureGen.get() == expectedGen) {
+                        if (foregroundStarted) {
+                            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                            foregroundStarted = false
+                        }
+                        stopSelf(lastStartId)
+                    }
+                }
             }
-            encoder = null
-            runCatching { inputSurface?.release() }
-            inputSurface = null
-            projection?.let { mp ->
-                runCatching { mp.unregisterCallback(projectionCallback) }
-                runCatching { mp.stop() }
-            }
-            projection = null
-            workerThread.quitSafely()
-            main.post { stopSelf() }
         }
     }
 
     override fun onDestroy() {
-        teardown("service_destroyed")
+        teardown("service_destroyed", captureGen.get())
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             receiverRegistered = false
@@ -329,6 +379,7 @@ class SkydiveProjectionService : Service() {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             foregroundStarted = false
         }
+        workerThread.quitSafely()
         super.onDestroy()
     }
 

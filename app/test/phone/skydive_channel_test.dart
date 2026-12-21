@@ -496,6 +496,106 @@ void main() {
       expect(await run(PhoneOperatorCancellation()), isNull);
       expect(skydiveCalls, isEmpty);
     });
+
+    test('runSkydiveExperimentalOperatorTask falls back on 0-step setup errors and adapts captureMode to background flag', () async {
+      const skydiveMethods = MethodChannel('test/skydive/fallback');
+      final recordedCaptureModes = <String?>[];
+      var nextResponse = <Object?, Object?>{};
+
+      messenger.setMockMethodCallHandler(skydiveMethods, (call) async {
+        if (call.method == 'status') {
+          return {
+            'privilegedMode': 'shizuku',
+            'privilegedReady': true,
+            'a11yConnected': true,
+            'active': false,
+            'phase': 'idle',
+          };
+        }
+        if (call.method == 'runOnceTask') {
+          recordedCaptureModes.add((call.arguments as Map?)?['captureMode'] as String?);
+          return nextResponse;
+        }
+        if (call.method == 'stopSession') return true;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(skydiveMethods, null));
+
+      final store = _MemoryCredStore(
+        const SkydiveCredentials(
+          accessToken: 'fresh_token',
+          accountId: 'acct_live',
+          planType: 'pro',
+          expiresAt: 9999999999,
+        ),
+      );
+      final channel = SkydiveChannel(methods: skydiveMethods);
+      final auth = SkydiveAuthService(store: store, nowUnixSecs: () => 1000);
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(channel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.refreshStatus();
+      await ctrl.setUseAsExperimentalChannel(true);
+      await ctrl.setCaptureMode(SkydiveCaptureMode.mainA11y);
+
+      final runTaskProvider = Provider<
+        Future<Map<String, Object>?> Function({required bool background})
+      >(
+        (ref) => ({required background}) => runSkydiveExperimentalOperatorTask(
+          ref,
+          goal: '查看电池',
+          background: background,
+          budget: const Duration(seconds: 30),
+          cancellation: PhoneOperatorCancellation(),
+        ),
+      );
+      final runTask = container.read(runTaskProvider);
+
+      // 1) Pre-execution 0-step failures fall back to null so legacy PhoneOperator handles the task.
+      for (final code in ['privileged_unavailable', 'not_signed_in', 'unauthorized', 'forbidden']) {
+        nextResponse = {
+          'completed': false,
+          'stopReason': 'error',
+          'actionsExecuted': 0,
+          'errorCode': code,
+          'errorMessage': 'pre-check failed: $code',
+        };
+        expect(await runTask(background: true), isNull, reason: 'expected fallback for $code');
+      }
+      // background=true + privilegedReady=true overrides mainA11y to background_virtual.
+      expect(recordedCaptureModes, everyElement('background_virtual'));
+
+      // 2) Failure AFTER executing steps returns a handoff instead of re-running via legacy loop.
+      nextResponse = {
+        'completed': false,
+        'stopReason': 'error',
+        'actionsExecuted': 2,
+        'errorCode': 'unauthorized',
+        'errorMessage': 'token expired mid-task',
+      };
+      final partial = await runTask(background: true);
+      expect(partial, isNotNull);
+      expect(partial!['text'], contains('执行步数：2'));
+
+      // 3) background=false maps background_virtual to main_privileged when privilegedReady.
+      recordedCaptureModes.clear();
+      await ctrl.setCaptureMode(SkydiveCaptureMode.backgroundVirtual);
+      nextResponse = {
+        'completed': true,
+        'stopReason': 'computer_stop',
+        'actionsExecuted': 1,
+        'summary': '完成',
+      };
+      final mainRes = await runTask(background: false);
+      expect(mainRes, isNotNull);
+      expect(recordedCaptureModes, ['main_privileged']);
+    });
   });
 
   group('SkydiveController state, persistence & event stream', () {
@@ -580,7 +680,73 @@ void main() {
       expect(state.safetyAlert?.canHandoff, isTrue);
       expect(state.phase, 'paused_safety');
     });
+
+    test('startSession rejects re-entrant double tap while ensureFreshCredentials is in flight', () async {
+      SharedPreferences.setMockInitialValues({});
+      final authGate = Completer<SkydiveCredentials?>();
+      final fakeChannel = _CountingStartSkydiveChannel();
+      final auth = _DelayedAuthService(authGate.future);
+
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(auth),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      final first = ctrl.startSession(prompt: '打开设置');
+      final second = ctrl.startSession(prompt: '打开设置');
+
+      expect(await second, isFalse);
+      authGate.complete(
+        const SkydiveCredentials(
+          accessToken: 'tok_1',
+          accountId: 'acct_1',
+          planType: 'pro',
+          expiresAt: 9999999999,
+        ),
+      );
+      expect(await first, isTrue);
+      expect(fakeChannel.startCount, 1);
+    });
   });
+}
+
+class _DelayedAuthService extends SkydiveAuthService {
+  _DelayedAuthService(this._future) : super(store: _MemoryCredStore());
+
+  final Future<SkydiveCredentials?> _future;
+
+  @override
+  Future<SkydiveCredentials?> ensureFreshCredentials() => _future;
+}
+
+class _CountingStartSkydiveChannel extends SkydiveChannel {
+  int startCount = 0;
+
+  @override
+  Stream<SkydiveEvent> get events => const Stream<SkydiveEvent>.empty();
+
+  @override
+  Future<SkydiveStartResult> startSession({
+    required String accessToken,
+    String? accountId,
+    required String prompt,
+    SkydiveCaptureMode captureMode = SkydiveCaptureMode.backgroundVirtual,
+    SkydiveSpeed speed = SkydiveSpeed.standard,
+    SkydiveReasoning reasoning = SkydiveReasoning.low,
+    String? model,
+    bool once = false,
+    int? maxDurationSec,
+    String? initialPackage,
+    bool allowSettings = false,
+    bool uiContext = true,
+  }) async {
+    startCount++;
+    return const SkydiveStartResult(ok: true, sessionId: 'sd_once');
+  }
 }
 
 class _StreamSkydiveChannel extends SkydiveChannel {

@@ -25,6 +25,7 @@ class PassthroughH264EncoderFactory(
 
     private val queueLock = Any()
     private val pendingFrames = ArrayDeque<QueuedFrame>(MAX_PENDING_FRAMES)
+    private var lastIdr: PackedFrame? = null
 
     private val bufferLock = Any()
     private var reusableBuffer: JavaI420Buffer? = null
@@ -47,7 +48,7 @@ class PassthroughH264EncoderFactory(
     override fun createEncoder(info: VideoCodecInfo): VideoEncoder? {
         if (!info.name.equals(H264_NAME, ignoreCase = true)) return null
         return PassthroughH264Encoder(
-            pollNextFrame = ::pollNextFrame,
+            pollMatchingFrame = ::pollMatchingFrame,
             onKeyFrameRequested = onKeyFrameRequested,
         )
     }
@@ -67,7 +68,21 @@ class PassthroughH264EncoderFactory(
             buf
         }
 
+        enqueueFrame(frame, timestampNs)
+
+        val videoFrame = VideoFrame(triggerBuffer, 0, timestampNs)
+        try {
+            observer.onFrameCaptured(videoFrame)
+        } finally {
+            videoFrame.release()
+        }
+    }
+
+    internal fun enqueueFrame(frame: PackedFrame, timestampNs: Long) {
         synchronized(queueLock) {
+            if (frame.isKeyFrame) {
+                lastIdr = frame
+            }
             if (pendingFrames.size >= MAX_PENDING_FRAMES) {
                 val nonKeyIdx = pendingFrames.indexOfFirst { !it.frame.isKeyFrame }
                 if (nonKeyIdx >= 0) {
@@ -78,18 +93,12 @@ class PassthroughH264EncoderFactory(
             }
             pendingFrames.addLast(QueuedFrame(frame, timestampNs))
         }
-
-        val videoFrame = VideoFrame(triggerBuffer, 0, timestampNs)
-        try {
-            observer.onFrameCaptured(videoFrame)
-        } finally {
-            videoFrame.release()
-        }
     }
 
     fun releaseResources() {
         synchronized(queueLock) {
             pendingFrames.clear()
+            lastIdr = null
         }
         synchronized(bufferLock) {
             released = true
@@ -100,9 +109,48 @@ class PassthroughH264EncoderFactory(
         }
     }
 
-    private fun pollNextFrame(): QueuedFrame? = synchronized(queueLock) {
-        pendingFrames.removeFirstOrNull()
-    }
+    /**
+     * Aligns queued Annex-B packets against the VideoFrame timestamp received in `encode()` at
+     * microsecond precision so frames dropped by libwebrtc's FrameDropper never desync the queue.
+     */
+    internal fun pollMatchingFrame(frameTimestampNs: Long, keyFrameRequested: Boolean): PackedFrame? =
+        synchronized(queueLock) {
+            val targetUs = frameTimestampNs / 1_000L
+            while (pendingFrames.isNotEmpty() && pendingFrames.first().timestampNs / 1_000L < targetUs) {
+                pendingFrames.removeFirst()
+            }
+
+            if (keyFrameRequested) {
+                val latestIdrIdx = pendingFrames.indexOfLast { it.frame.isKeyFrame }
+                if (latestIdrIdx >= 0) {
+                    val idr = pendingFrames[latestIdrIdx].frame
+                    repeat(latestIdrIdx + 1) { pendingFrames.removeFirst() }
+                    return@synchronized idr
+                }
+                val matchedNonKey = if (pendingFrames.isNotEmpty() &&
+                    pendingFrames.first().timestampNs / 1_000L == targetUs
+                ) {
+                    pendingFrames.removeFirst().frame
+                } else {
+                    null
+                }
+                val cached = lastIdr
+                if (cached != null &&
+                    (matchedNonKey == null || (cached.width == matchedNonKey.width && cached.height == matchedNonKey.height))
+                ) {
+                    return@synchronized cached
+                }
+                return@synchronized null
+            }
+
+            val head = pendingFrames.firstOrNull() ?: return@synchronized null
+            if (head.timestampNs / 1_000L == targetUs) {
+                return@synchronized pendingFrames.removeFirst().frame
+            }
+            // Head belongs to a newer trigger frame (e.g., targetUs was evicted under backpressure);
+            // keep head queued for its own VideoFrame instead of shifting subsequent frames.
+            null
+        }
 
     private companion object {
         private const val H264_NAME = "H264"
@@ -111,7 +159,7 @@ class PassthroughH264EncoderFactory(
 }
 
 internal class PassthroughH264Encoder(
-    private val pollNextFrame: () -> PassthroughH264EncoderFactory.QueuedFrame?,
+    private val pollMatchingFrame: (Long, Boolean) -> PackedFrame?,
     private val onKeyFrameRequested: () -> Unit,
 ) : VideoEncoder {
     @Volatile
@@ -137,22 +185,22 @@ internal class PassthroughH264Encoder(
             maybeRequestKeyFrame()
         }
 
-        val queued = pollNextFrame() ?: return VideoCodecStatus.NO_OUTPUT
+        val selected = pollMatchingFrame(frame.timestampNs, keyRequested) ?: return VideoCodecStatus.NO_OUTPUT
         val cb = callback ?: return VideoCodecStatus.UNINITIALIZED
 
         // Native WebRTC requires a direct ByteBuffer for EncodedImage.
-        val bytes = queued.frame.bytes
+        val bytes = selected.bytes
         val direct = ByteBuffer.allocateDirect(bytes.size)
         direct.put(bytes)
         direct.flip()
 
         val encoded = EncodedImage.builder()
             .setBuffer(direct, null)
-            .setEncodedWidth(queued.frame.width)
-            .setEncodedHeight(queued.frame.height)
+            .setEncodedWidth(selected.width)
+            .setEncodedHeight(selected.height)
             .setCaptureTimeNs(frame.timestampNs)
             .setFrameType(
-                if (queued.frame.isKeyFrame) {
+                if (selected.isKeyFrame) {
                     EncodedImage.FrameType.VideoFrameKey
                 } else {
                     EncodedImage.FrameType.VideoFrameDelta

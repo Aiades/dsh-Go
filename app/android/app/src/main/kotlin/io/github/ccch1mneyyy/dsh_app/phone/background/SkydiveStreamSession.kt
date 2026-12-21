@@ -230,12 +230,7 @@ internal class SkydiveStreamSession(private val context: Context) {
             encoderThread = encThread
             val encHandler = Handler(encThread.looper)
 
-            val codec = createAndConfigureEncoder(width, height, fps, bitrate)
-            encoder = codec
-            val surface = codec.createInputSurface()
-            inputSurface = surface
-
-            codec.setCallback(object : MediaCodec.Callback() {
+            val encCallback = object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(mc: MediaCodec, index: Int) = Unit
                 override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                     try {
@@ -261,7 +256,13 @@ internal class SkydiveStreamSession(private val context: Context) {
                 }
                 override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
                 override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) = Unit
-            }, encHandler)
+            }
+
+            // Asynchronous MediaCodec contract requires setCallback() before configure().
+            val codec = createAndConfigureEncoder(width, height, fps, bitrate, encCallback, encHandler)
+            encoder = codec
+            val surface = codec.createInputSurface()
+            inputSurface = surface
 
             val vd = displays.createVirtualDisplay("dsh-skydive", width, height, dpi, surface, flags)
                 ?: throw SessionFault("displayUnsupported", "createVirtualDisplay returned null")
@@ -575,7 +576,14 @@ internal class SkydiveStreamSession(private val context: Context) {
 
     // ---- MediaCodec setup --------------------------------------------------
 
-    private fun createAndConfigureEncoder(width: Int, height: Int, fps: Int, bitrate: Int): MediaCodec {
+    private fun createAndConfigureEncoder(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrate: Int,
+        callback: MediaCodec.Callback,
+        handler: Handler,
+    ): MediaCodec {
         val attempts = listOf(
             // 0: Baseline profile + Level 4 + zero B-frames + prepend SPS/PPS + realtime priority
             buildFormat(width, height, fps, bitrate, profile = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
@@ -594,6 +602,7 @@ internal class SkydiveStreamSession(private val context: Context) {
         for (format in attempts) {
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             try {
+                codec.setCallback(callback, handler)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 return codec
             } catch (e: Throwable) {

@@ -171,6 +171,7 @@ class SkydiveController extends Notifier<SkydiveState> {
   StreamSubscription<SkydiveEvent>? _eventSub;
   SkydiveCallbackServer? _callbackServer;
   Future<void>? _initialLoad;
+  bool _startingSession = false;
 
   SkydiveAuthService get _auth => ref.read(skydiveAuthServiceProvider);
   SkydiveChannel get _channel => ref.read(skydiveChannelProvider);
@@ -520,11 +521,15 @@ class SkydiveController extends Notifier<SkydiveState> {
     bool once = false,
     int? maxDurationSec,
   }) async {
+    if (_startingSession || state.sessionActive) {
+      return false;
+    }
     final trimmedPrompt = prompt.trim();
     if (trimmedPrompt.isEmpty) {
       state = state.copyWith(lastError: '请输入任务指令');
       return false;
     }
+    _startingSession = true;
     try {
       final creds = await _auth.ensureFreshCredentials();
       if (!ref.mounted) return false;
@@ -570,6 +575,8 @@ class SkydiveController extends Notifier<SkydiveState> {
         state = state.copyWith(sessionActive: false, phase: 'idle', lastError: e.message);
       }
       return false;
+    } finally {
+      _startingSession = false;
     }
   }
 

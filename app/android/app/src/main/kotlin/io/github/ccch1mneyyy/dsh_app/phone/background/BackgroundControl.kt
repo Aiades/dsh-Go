@@ -78,14 +78,39 @@ class BackgroundControl private constructor(context: Context) {
     }
 
     /**
-     * Exclusively borrows the active privileged channel for Skydive (or connects the selected
-     * privileged mode if idle). Mutually exclusive with ordinary background tasks and self-checks.
+     * Borrows the active privileged channel for Skydive (or connects the selected privileged mode
+     * if idle). When [allowSharedChannel] is true and a live privileged channel is already active
+     * (e.g. held by an in-flight background `PhoneTask`), Skydive shares that multiplexed channel
+     * without disturbing `taskResource`, because `OP_SKYDIVE_*` routes to its own independent
+     * `SkydiveStreamSession`. Still mutually exclusive with another Skydive session or self-check.
      */
-    fun borrowForSkydive(mayStart: () -> Boolean = { true }): SkydiveBorrow? {
+    fun borrowForSkydive(
+        mayStart: () -> Boolean = { true },
+        allowSharedChannel: Boolean = false,
+    ): SkydiveBorrow? {
         if (!androidOk() || !mayStart() || interruptRequested) return null
         val pendingRestore = synchronized(keepGuard) { restoring }
         if (pendingRestore != null && !pendingRestore.isDone) {
             runCatching { pendingRestore.get(5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        if (allowSharedChannel) {
+            val shared = synchronized(this) {
+                synchronized(keepGuard) {
+                    val peer = channel
+                    if (mode !in PrivilegedKeepState.MODES || peer == null || !peer.alive() ||
+                        selectingResource || interruptRequested || interruptFinishing ||
+                        borrowActive || selectionChange != null) {
+                        null
+                    } else {
+                        val ticket = keep.selectionTicket()
+                        SkydiveBorrow(peer, ticket.mode, ticket).also { skydiveBorrow = it }
+                    }
+                }
+            }
+            if (shared != null) {
+                notifyChanged()
+                return shared
+            }
         }
         val selection = synchronized(this) {
             synchronized(keepGuard) {
