@@ -51,7 +51,8 @@ internal class SkydiveAnnotationStore(
             override val id: String?,
             val center: SkydivePoint,
             val radius: Double,
-            val normalized: Boolean,
+            val normalizedCenter: Boolean,
+            val normalizedRadius: Boolean,
             val strokeColor: Int?,
             val fillColor: Int?,
             val strokeWidth: Float,
@@ -63,7 +64,8 @@ internal class SkydiveAnnotationStore(
             val radius: Double,
             val startDegrees: Float,
             val sweepDegrees: Float,
-            val normalized: Boolean,
+            val normalizedCenter: Boolean,
+            val normalizedRadius: Boolean,
             val strokeColor: Int,
             val strokeWidth: Float,
         ) : DrawableItem()
@@ -114,13 +116,14 @@ internal class SkydiveAnnotationStore(
     }
 
     fun setPreviewLabel(commandId: String, text: String) {
-        if (text.isBlank()) return
+        val bounded = text.trim().take(MAX_TEXT_CHARS)
+        if (bounded.isEmpty()) return
         synchronized(lock) {
             if (previews.size >= 8 && !previews.containsKey(commandId)) {
                 val oldest = previews.keys.firstOrNull()
                 if (oldest != null) previews.remove(oldest)
             }
-            previews[commandId] = PreviewLabel(commandId, text.trim())
+            previews[commandId] = PreviewLabel(commandId, bounded)
         }
     }
 
@@ -133,9 +136,89 @@ internal class SkydiveAnnotationStore(
         cmd: SkydiveCommand,
         wireW: Int,
         wireH: Int,
-    ): ApplyResult = synchronized(lock) {
-        previews.remove(commandId)
-        when (cmd) {
+    ): ApplyResult {
+        // Handle eraser sweep lock-free so main-thread snapshot() never stalls on O(N*M) geometry math.
+        if (cmd is SkydiveCommand.DrawInk && cmd.tool == "eraser") {
+            return applyEraserLockFree(commandId, cmd, wireW, wireH)
+        }
+        return synchronized(lock) {
+            previews.remove(commandId)
+            applyLocked(cmd)
+        }
+    }
+
+    private fun applyEraserLockFree(
+        commandId: String,
+        cmd: SkydiveCommand.DrawInk,
+        wireW: Int,
+        wireH: Int,
+    ): ApplyResult {
+        when (cmd.gesture) {
+            "lift", "move", "hold", "on", "off" -> return ApplyResult.Ok(count(), changed = false)
+            "copy", "cut", "paste" -> return ApplyResult.Error("unsupported_drawing")
+            "stroke", "down" -> Unit
+            else -> return ApplyResult.Error("unsupported_drawing")
+        }
+        val boundedPts = cmd.points.take(MAX_ERASER_POINTS)
+        if (boundedPts.isEmpty() || !boundedPts.all(::validPoint)) {
+            return ApplyResult.Error("malformed_drawing")
+        }
+        val safeW = wireW.coerceAtLeast(1)
+        val safeH = wireH.coerceAtLeast(1)
+        val eraserNorm = boundedPts.all(::isNormalized)
+        val ePts = boundedPts.map { toWireSpace(it, eraserNorm, safeW, safeH) }
+        val rawRadius = (cmd.size ?: 24.0).coerceIn(0.005, 120.0)
+        val rWire = if (rawRadius <= 1.0) rawRadius * min(safeW, safeH) else rawRadius
+
+        val snapshotItems = synchronized(lock) {
+            previews.remove(commandId)
+            items.toList()
+        }
+        if (snapshotItems.isEmpty()) {
+            return ApplyResult.Ok(count = 0, changed = false)
+        }
+
+        // Compute bounding box of eraser stroke once outside lock for O(1) fast rejection.
+        val pad = rWire + 18.0
+        var eMinX = Double.POSITIVE_INFINITY
+        var eMinY = Double.POSITIVE_INFINITY
+        var eMaxX = Double.NEGATIVE_INFINITY
+        var eMaxY = Double.NEGATIVE_INFINITY
+        for ((ex, ey) in ePts) {
+            if (ex < eMinX) eMinX = ex
+            if (ey < eMinY) eMinY = ey
+            if (ex > eMaxX) eMaxX = ex
+            if (ey > eMaxY) eMaxY = ey
+        }
+        eMinX -= pad
+        eMinY -= pad
+        eMaxX += pad
+        eMaxY += pad
+
+        val toRemove = java.util.IdentityHashMap<DrawableItem, Boolean>()
+        for (item in snapshotItems) {
+            if (itemIntersectsEraserBbox(item, ePts, pad, eMinX, eMinY, eMaxX, eMaxY, safeW, safeH)) {
+                toRemove[item] = true
+            }
+        }
+        if (toRemove.isEmpty()) {
+            return ApplyResult.Ok(count(), changed = false)
+        }
+        return synchronized(lock) {
+            var removed = 0
+            val iter = items.iterator()
+            while (iter.hasNext()) {
+                if (toRemove.containsKey(iter.next())) {
+                    iter.remove()
+                    removed += 1
+                }
+            }
+            ApplyResult.Ok(items.size, changed = removed > 0)
+        }
+    }
+
+    private fun applyLocked(cmd: SkydiveCommand): ApplyResult {
+        return when (cmd) {
             SkydiveCommand.ClearAnnotations -> {
                 val had = items.isNotEmpty() || previews.isNotEmpty()
                 items.clear()
@@ -161,7 +244,8 @@ internal class SkydiveAnnotationStore(
                 } else if (cmd.size != null) {
                     w = cmd.size.width
                     h = cmd.size.height
-                    normSize = normOrigin && w <= 1.0 && h <= 1.0
+                    // Classify size unit independently from origin unit (R10).
+                    normSize = w <= 1.0 && h <= 1.0
                 } else {
                     w = if (normOrigin) 0.25 else 120.0
                     h = if (normOrigin) 0.08 else 60.0
@@ -199,7 +283,8 @@ internal class SkydiveAnnotationStore(
                 if (!validPoint(cmd.center) || !validPositive(cmd.radius)) {
                     return ApplyResult.Error("malformed_drawing")
                 }
-                val norm = isNormalized(cmd.center) && cmd.radius <= 1.0
+                val normCenter = isNormalized(cmd.center)
+                val normRadius = cmd.radius <= 1.0
                 val stroke = parseDrawingColor(cmd.style.stroke ?: cmd.style.color, DEFAULT_COLOR_ARGB)
                 val fill = cmd.style.fill?.let { parseDrawingColor(it, stroke) }
                 val sw = (cmd.style.width?.toFloat() ?: 3.5f).coerceIn(1f, 24f)
@@ -208,7 +293,8 @@ internal class SkydiveAnnotationStore(
                         id = cmd.id,
                         center = cmd.center,
                         radius = cmd.radius,
-                        normalized = norm,
+                        normalizedCenter = normCenter,
+                        normalizedRadius = normRadius,
                         strokeColor = stroke,
                         fillColor = fill,
                         strokeWidth = sw,
@@ -220,7 +306,8 @@ internal class SkydiveAnnotationStore(
                 if (!validPoint(cmd.center) || !validPositive(cmd.radius)) {
                     return ApplyResult.Error("malformed_drawing")
                 }
-                val norm = isNormalized(cmd.center) && cmd.radius <= 1.0
+                val normCenter = isNormalized(cmd.center)
+                val normRadius = cmd.radius <= 1.0
                 val stroke = parseDrawingColor(cmd.style.stroke ?: cmd.style.color, DEFAULT_COLOR_ARGB)
                 val sw = (cmd.style.width?.toFloat() ?: 3.5f).coerceIn(1f, 24f)
                 val sweep = (cmd.endDegrees - cmd.startDegrees).toFloat().let { if (it == 0f) 180f else it }
@@ -231,7 +318,8 @@ internal class SkydiveAnnotationStore(
                         radius = cmd.radius,
                         startDegrees = cmd.startDegrees.toFloat(),
                         sweepDegrees = sweep,
-                        normalized = norm,
+                        normalizedCenter = normCenter,
+                        normalizedRadius = normRadius,
                         strokeColor = stroke,
                         strokeWidth = sw,
                     ),
@@ -257,7 +345,8 @@ internal class SkydiveAnnotationStore(
                 ApplyResult.Ok(items.size, changed = true)
             }
             is SkydiveCommand.DrawPolyline -> {
-                if (cmd.points.isEmpty() || !cmd.points.all(::validPoint)) {
+                val pts = cmd.points.take(MAX_POINTS_PER_STROKE)
+                if (pts.isEmpty() || !pts.all(::validPoint)) {
                     return ApplyResult.Error("malformed_drawing")
                 }
                 val stroke = parseDrawingColor(cmd.style.stroke ?: cmd.style.color, DEFAULT_COLOR_ARGB)
@@ -265,8 +354,8 @@ internal class SkydiveAnnotationStore(
                 appendItem(
                     DrawableItem.Polyline(
                         id = cmd.id,
-                        points = cmd.points,
-                        normalized = cmd.points.all(::isNormalized),
+                        points = pts,
+                        normalized = pts.all(::isNormalized),
                         color = stroke,
                         strokeWidth = sw,
                     ),
@@ -276,7 +365,7 @@ internal class SkydiveAnnotationStore(
             is SkydiveCommand.DrawPlatter -> {
                 if (!validPoint(cmd.at)) return ApplyResult.Error("malformed_drawing")
                 val accent = parseDrawingColor(cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill, DEFAULT_COLOR_ARGB)
-                val text = cmd.text?.trim().orEmpty()
+                val text = cmd.text?.trim()?.take(MAX_TEXT_CHARS).orEmpty()
                 if (text.isNotEmpty()) {
                     appendItem(
                         DrawableItem.Label(
@@ -289,17 +378,18 @@ internal class SkydiveAnnotationStore(
                         ),
                     )
                 } else {
-                    val norm = isNormalized(cmd.at)
-                    val w = cmd.size?.width ?: if (norm) 0.28 else 140.0
-                    val h = cmd.size?.height ?: if (norm) 0.06 else 44.0
+                    val normOrigin = isNormalized(cmd.at)
+                    val w = cmd.size?.width ?: if (normOrigin) 0.28 else 140.0
+                    val h = cmd.size?.height ?: if (normOrigin) 0.06 else 44.0
+                    val normSize = if (cmd.size != null) (w <= 1.0 && h <= 1.0) else normOrigin
                     appendItem(
                         DrawableItem.Rect(
                             id = cmd.id,
                             origin = cmd.at,
                             width = w,
                             height = h,
-                            normalizedOrigin = norm,
-                            normalizedSize = norm && w <= 1.0 && h <= 1.0,
+                            normalizedOrigin = normOrigin,
+                            normalizedSize = normSize,
                             strokeColor = accent,
                             fillColor = withAlpha(0xFF17181D.toInt(), 0xD8),
                             strokeWidth = 2.5f,
@@ -309,7 +399,8 @@ internal class SkydiveAnnotationStore(
                 ApplyResult.Ok(items.size, changed = true)
             }
             is SkydiveCommand.DrawLabel -> {
-                if (!validPoint(cmd.at) || cmd.text.isBlank()) {
+                val text = cmd.text.trim().take(MAX_TEXT_CHARS)
+                if (!validPoint(cmd.at) || text.isEmpty()) {
                     return ApplyResult.Error("malformed_drawing")
                 }
                 val accent = parseDrawingColor(cmd.style.color ?: cmd.style.stroke ?: cmd.style.fill, DEFAULT_COLOR_ARGB)
@@ -317,19 +408,19 @@ internal class SkydiveAnnotationStore(
                     DrawableItem.Label(
                         id = cmd.id,
                         at = cmd.at,
-                        text = cmd.text.trim(),
+                        text = text,
                         normalized = isNormalized(cmd.at),
                         accentColor = accent,
                     ),
                 )
                 ApplyResult.Ok(items.size, changed = true)
             }
-            is SkydiveCommand.DrawInk -> applyInk(cmd, wireW, wireH)
+            is SkydiveCommand.DrawInk -> applyInkLocked(cmd)
             else -> ApplyResult.Error("unsupported_drawing")
         }
     }
 
-    private fun applyInk(cmd: SkydiveCommand.DrawInk, wireW: Int, wireH: Int): ApplyResult {
+    private fun applyInkLocked(cmd: SkydiveCommand.DrawInk): ApplyResult {
         when (cmd.gesture) {
             "lift", "move", "hold", "on", "off" -> return ApplyResult.Ok(items.size, changed = false)
             "copy", "cut", "paste" -> return ApplyResult.Error("unsupported_drawing")
@@ -340,19 +431,15 @@ internal class SkydiveAnnotationStore(
         if (tool == "bg" || tool == "selection") {
             return ApplyResult.Error("unsupported_drawing")
         }
-        if (cmd.points.isEmpty() || !cmd.points.all(::validPoint)) {
+        val pts = cmd.points.take(MAX_POINTS_PER_STROKE)
+        if (pts.isEmpty() || !pts.all(::validPoint)) {
             return ApplyResult.Error("malformed_drawing")
-        }
-        if (tool == "eraser") {
-            val radius = (cmd.size ?: 24.0).coerceIn(8.0, 120.0)
-            val erased = eraseIntersecting(cmd.points, radius, wireW.coerceAtLeast(1), wireH.coerceAtLeast(1))
-            return ApplyResult.Ok(items.size, changed = erased > 0)
         }
         val color = parseDrawingColor(cmd.color, DEFAULT_COLOR_ARGB)
         if (tool == "text1") {
-            val text = cmd.text?.trim().orEmpty()
+            val text = cmd.text?.trim()?.take(MAX_TEXT_CHARS).orEmpty()
             if (text.isEmpty()) return ApplyResult.Error("malformed_drawing")
-            val anchor = cmd.points.first()
+            val anchor = pts.first()
             appendItem(
                 DrawableItem.Label(
                     id = cmd.id,
@@ -369,8 +456,8 @@ internal class SkydiveAnnotationStore(
             appendItem(
                 DrawableItem.Polyline(
                     id = cmd.id,
-                    points = cmd.points,
-                    normalized = cmd.points.all(::isNormalized),
+                    points = pts,
+                    normalized = pts.all(::isNormalized),
                     color = color,
                     strokeWidth = sw,
                 ),
@@ -390,43 +477,22 @@ internal class SkydiveAnnotationStore(
         items.addLast(item)
     }
 
-    private fun eraseIntersecting(
-        eraserPts: List<SkydivePoint>,
-        eraserRadius: Double,
-        wireW: Int,
-        wireH: Int,
-    ): Int {
-        val eraserNorm = eraserPts.all(::isNormalized)
-        val ePts = eraserPts.map { toWireSpace(it, eraserNorm, wireW, wireH) }
-        val rWire = if (eraserNorm && eraserRadius <= 1.0) {
-            eraserRadius * min(wireW, wireH)
-        } else {
-            eraserRadius
-        }
-        var removed = 0
-        val iter = items.iterator()
-        while (iter.hasNext()) {
-            val item = iter.next()
-            if (itemIntersectsEraser(item, ePts, rWire, wireW, wireH)) {
-                iter.remove()
-                removed += 1
-            }
-        }
-        return removed
-    }
-
-    private fun itemIntersectsEraser(
+    private fun itemIntersectsEraserBbox(
         item: DrawableItem,
         eraserPts: List<Pair<Double, Double>>,
-        radius: Double,
+        hitDist: Double,
+        eMinX: Double,
+        eMinY: Double,
+        eMaxX: Double,
+        eMaxY: Double,
         wireW: Int,
         wireH: Int,
     ): Boolean {
         val itemPts: List<Pair<Double, Double>> = when (item) {
             is DrawableItem.Polyline -> item.points.map { toWireSpace(it, item.normalized, wireW, wireH) }
             is DrawableItem.Label -> listOf(toWireSpace(item.at, item.normalized, wireW, wireH))
-            is DrawableItem.Circle -> listOf(toWireSpace(item.center, item.normalized, wireW, wireH))
-            is DrawableItem.Arc -> listOf(toWireSpace(item.center, item.normalized, wireW, wireH))
+            is DrawableItem.Circle -> listOf(toWireSpace(item.center, item.normalizedCenter, wireW, wireH))
+            is DrawableItem.Arc -> listOf(toWireSpace(item.center, item.normalizedCenter, wireW, wireH))
             is DrawableItem.Rect -> {
                 val (ox, oy) = toWireSpace(item.origin, item.normalizedOrigin, wireW, wireH)
                 val rw = if (item.normalizedSize) item.width * wireW else item.width
@@ -434,9 +500,23 @@ internal class SkydiveAnnotationStore(
                 listOf(ox to oy, (ox + rw) to oy, (ox + rw) to (oy + rh), ox to (oy + rh), (ox + rw / 2) to (oy + rh / 2))
             }
         }
+        // Fast bounding-box reject before quadratic distance scan.
+        var iMinX = Double.POSITIVE_INFINITY
+        var iMinY = Double.POSITIVE_INFINITY
+        var iMaxX = Double.NEGATIVE_INFINITY
+        var iMaxY = Double.NEGATIVE_INFINITY
+        for ((ix, iy) in itemPts) {
+            if (ix < iMinX) iMinX = ix
+            if (iy < iMinY) iMinY = iy
+            if (ix > iMaxX) iMaxX = ix
+            if (iy > iMaxY) iMaxY = iy
+        }
+        if (iMaxX < eMinX || iMinX > eMaxX || iMaxY < eMinY || iMinY > eMaxY) {
+            return false
+        }
         for ((ix, iy) in itemPts) {
             for ((ex, ey) in eraserPts) {
-                if (hypot(ix - ex, iy - ey) <= radius + 18.0) return true
+                if (hypot(ix - ex, iy - ey) <= hitDist) return true
             }
         }
         return false
@@ -444,6 +524,9 @@ internal class SkydiveAnnotationStore(
 
     companion object {
         const val MAX_DRAWINGS = 128
+        const val MAX_POINTS_PER_STROKE = SkydiveEvents.MAX_POINTS_PER_STROKE
+        const val MAX_TEXT_CHARS = SkydiveEvents.MAX_TEXT_CHARS
+        const val MAX_ERASER_POINTS = SkydiveEvents.MAX_ERASER_POINTS
         const val DEFAULT_COLOR_ARGB: Int = 0xFF38BDF8.toInt()
         private val PEN_TOOLS = setOf("pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7")
 
@@ -473,6 +556,27 @@ internal class SkydiveAnnotationStore(
                 val sx = if (wireW > 0) viewW / wireW.toFloat() else 1f
                 val sy = if (wireH > 0) viewH / wireH.toFloat() else 1f
                 (pt.x.toFloat() * sx) to (pt.y.toFloat() * sy)
+            }
+        }
+
+        fun mapRadiusToView(
+            radius: Double,
+            normalizedRadius: Boolean,
+            wireW: Int,
+            wireH: Int,
+            viewW: Float,
+            viewH: Float,
+        ): Float {
+            if (viewW <= 0f || viewH <= 0f) return 0f
+            return if (normalizedRadius) {
+                radius.toFloat() * min(viewW, viewH)
+            } else {
+                val scale = if (wireW > 0 && wireH > 0) {
+                    min(viewW / wireW.toFloat(), viewH / wireH.toFloat())
+                } else {
+                    1f
+                }
+                radius.toFloat() * scale
             }
         }
 
@@ -610,30 +714,32 @@ class SkydiveAnnotationOverlay(
             canvasView?.invalidate()
             return
         }
-        val target = host.resolveTarget() ?: return
-        val view = AnnotationCanvasView(target.windowContext, store) { wireW to wireH }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            target.windowType,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        for (target in host.resolveTargets()) {
+            val view = AnnotationCanvasView(target.windowContext, store) { wireW to wireH }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                target.windowType,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
-        }
-        val added = runCatching {
-            target.windowManager.addView(view, params)
-            true
-        }.getOrDefault(false)
-        if (added) {
-            attachedWm = target.windowManager
-            canvasView = view
+            val added = runCatching {
+                target.windowManager.addView(view, params)
+                true
+            }.getOrDefault(false)
+            if (added) {
+                attachedWm = target.windowManager
+                canvasView = view
+                return
+            }
         }
     }
 
@@ -682,6 +788,13 @@ class SkydiveAnnotationOverlay(
 
         private fun dpf(v: Float): Float =
             TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w != oldw || h != oldh) {
+                postInvalidate()
+            }
+        }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -762,12 +875,15 @@ class SkydiveAnnotationOverlay(
             vw: Float,
             vh: Float,
         ) {
-            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalized, ww, wh, vw, vh)
-            val r = if (item.normalized) {
-                item.radius.toFloat() * min(vw, vh)
-            } else {
-                item.radius.toFloat() * (if (ww > 0) vw / ww else 1f)
-            }.coerceAtLeast(dpf(6f))
+            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalizedCenter, ww, wh, vw, vh)
+            val r = SkydiveAnnotationStore.mapRadiusToView(
+                radius = item.radius,
+                normalizedRadius = item.normalizedRadius,
+                wireW = ww,
+                wireH = wh,
+                viewW = vw,
+                viewH = vh,
+            ).coerceAtLeast(dpf(6f))
             item.fillColor?.takeIf { Color.alpha(it) > 0 }?.let { fc ->
                 fillPaint.color = fc
                 canvas.drawCircle(cx, cy, r, fillPaint)
@@ -791,12 +907,15 @@ class SkydiveAnnotationOverlay(
             vw: Float,
             vh: Float,
         ) {
-            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalized, ww, wh, vw, vh)
-            val r = if (item.normalized) {
-                item.radius.toFloat() * min(vw, vh)
-            } else {
-                item.radius.toFloat() * (if (ww > 0) vw / ww else 1f)
-            }.coerceAtLeast(dpf(6f))
+            val (cx, cy) = SkydiveAnnotationStore.mapToView(item.center, item.normalizedCenter, ww, wh, vw, vh)
+            val r = SkydiveAnnotationStore.mapRadiusToView(
+                radius = item.radius,
+                normalizedRadius = item.normalizedRadius,
+                wireW = ww,
+                wireH = wh,
+                viewW = vw,
+                viewH = vh,
+            ).coerceAtLeast(dpf(6f))
             tmpRect.set(cx - r, cy - r, cx + r, cy + r)
             val sw = dpf(item.strokeWidth.coerceIn(1.5f, 10f))
             glowPaint.color = SkydiveAnnotationStore.withAlpha(item.strokeColor, 0x45)

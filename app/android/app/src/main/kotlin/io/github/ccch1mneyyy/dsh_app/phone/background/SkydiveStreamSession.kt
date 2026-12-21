@@ -430,11 +430,13 @@ internal class SkydiveStreamSession(private val context: Context) {
         val codec = encoder
         if (!active || codec == null) return failure("notActive")
         val bps = request.getInt(Proto.SKYDIVE_BITRATE, 0).coerceIn(300_000, 12_000_000)
-        runCatching {
+        val applied = runCatching {
             codec.setParameters(Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps)
             })
-        }
+            true
+        }.getOrDefault(false)
+        if (!applied) return failure("bitrate_update_failed")
         return Bundle().apply {
             putBoolean(Proto.OK, true)
             putInt(Proto.SKYDIVE_BITRATE, bps)

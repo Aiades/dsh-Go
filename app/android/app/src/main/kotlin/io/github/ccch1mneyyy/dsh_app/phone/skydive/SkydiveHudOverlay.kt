@@ -2,7 +2,7 @@ package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Color
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -12,6 +12,7 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -68,6 +69,7 @@ class SkydiveHudOverlay(
     private var drawingCount: Int = 0
     private var customSubtitle: String? = null
     private var replyExpanded: Boolean = false
+    private var imeSeenVisibleForReply: Boolean = false
     private var pendingConfirmId: String? = null
     private var pendingConfirmPrompt: String? = null
 
@@ -152,43 +154,46 @@ class SkydiveHudOverlay(
 
     private fun attachOnMain() {
         if (shown) return
-        val target = host.resolveTarget() ?: return
-        val ctx = target.windowContext
-        val root = buildRootView(ctx)
-        val statusBarH = statusBarHeightPx(ctx)
-        val dm = ctx.resources.displayMetrics
-        val defaultX = 0
-        val defaultY = statusBarH + dp(ctx, 10)
+        for (target in host.resolveTargets()) {
+            val ctx = target.windowContext
+            val root = buildRootView(ctx)
+            val statusBarH = statusBarHeightPx(ctx)
+            val defaultX = 0
+            val defaultY = statusBarH + dp(ctx, 10)
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            target.windowType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = defaultX
-            y = defaultY
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                target.windowType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = defaultX
+                y = defaultY
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
+
+            val added = runCatching {
+                target.windowManager.addView(root, params)
+                true
+            }.getOrDefault(false)
+            if (!added) continue
+
+            wm = target.windowManager
+            layoutParams = params
+            rootView = root
+            shown = true
+            installDragGesture(ctx, root)
+            installWindowInsetsAndLayoutGuards(root)
+            return
         }
-
-        val added = runCatching {
-            target.windowManager.addView(root, params)
-            true
-        }.getOrDefault(false)
-        if (!added) return
-
-        wm = target.windowManager
-        layoutParams = params
-        rootView = root
-        shown = true
-        installDragGesture(ctx, root, dm.widthPixels, dm.heightPixels, statusBarH)
     }
 
     private fun detachOnMain() {
@@ -219,7 +224,25 @@ class SkydiveHudOverlay(
 
     private fun buildRootView(ctx: Context): LinearLayout {
         val maxCardWidth = (ctx.resources.displayMetrics.widthPixels - dp(ctx, 24)).coerceAtLeast(dp(ctx, 240))
-        val container = LinearLayout(ctx).apply {
+        val container = HudContainerLayout(
+            context = ctx,
+            onBackPressed = {
+                if (replyExpanded) {
+                    collapseQuickReplyOnMain()
+                    true
+                } else {
+                    false
+                }
+            },
+            onOutsideTouch = {
+                if (replyExpanded) {
+                    collapseQuickReplyOnMain()
+                }
+            },
+            onConfigChanged = {
+                main.post { clampPositionOnMain() }
+            },
+        ).apply {
             orientation = LinearLayout.VERTICAL
             background = islandBackground(ctx, radiusDp = 24f)
             setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
@@ -298,7 +321,14 @@ class SkydiveHudOverlay(
                 topMargin = dp(ctx, 8)
             }
         }
-        val edit = EditText(ctx).apply {
+        val edit = BackInterceptEditText(ctx) {
+            if (replyExpanded) {
+                collapseQuickReplyOnMain()
+                true
+            } else {
+                false
+            }
+        }.apply {
             hint = "追问或补充指令…"
             setHintTextColor(FAINT_COLOR)
             setTextColor(INK_COLOR)
@@ -435,11 +465,19 @@ class SkydiveHudOverlay(
         if (hasConfirm) {
             confirmTextView?.text = pendingConfirmPrompt ?: "模型请求确认后继续操作"
         }
+        root.post { clampPositionOnMain() }
+    }
+
+    private fun collapseQuickReplyOnMain() {
+        if (replyExpanded) {
+            setReplyExpandedOnMain(false)
+        }
     }
 
     private fun setReplyExpandedOnMain(expanded: Boolean) {
         if (replyExpanded == expanded) return
         replyExpanded = expanded
+        imeSeenVisibleForReply = false
         updateFocusableFlagOnMain(focusable = expanded)
         renderOnMain()
         val edit = replyInput
@@ -452,6 +490,81 @@ class SkydiveHudOverlay(
         } else {
             hideKeyboardOnMain()
         }
+    }
+
+    private fun installWindowInsetsAndLayoutGuards(root: View) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener { _, insets ->
+                if (replyExpanded) {
+                    val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+                    if (imeVisible) {
+                        imeSeenVisibleForReply = true
+                    } else if (imeSeenVisibleForReply) {
+                        collapseQuickReplyOnMain()
+                    }
+                }
+                clampPositionOnMain()
+                insets
+            }
+        }
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            val newW = right - left
+            val newH = bottom - top
+            if (newW != oldW || newH != oldH) {
+                clampPositionOnMain()
+            }
+        }
+    }
+
+    private fun clampPositionOnMain() {
+        val view = rootView ?: return
+        val params = layoutParams ?: return
+        val manager = wm ?: return
+        val ctx = view.context
+        val bounds = visibleScreenBounds(ctx, manager)
+        val viewW = view.width.takeIf { it > 0 } ?: view.measuredWidth.takeIf { it > 0 } ?: dp(ctx, 220)
+        val viewH = view.height.takeIf { it > 0 } ?: view.measuredHeight.takeIf { it > 0 } ?: dp(ctx, 48)
+        val marginH = dp(ctx, 8)
+        val minY = bounds.top + dp(ctx, 4)
+        val maxY = (bounds.bottom - viewH - dp(ctx, 8)).coerceAtLeast(minY)
+        val maxOffsetX = ((bounds.width - viewW) / 2 - marginH).coerceAtLeast(0)
+        val clampedX = params.x.coerceIn(-maxOffsetX, maxOffsetX)
+        val clampedY = params.y.coerceIn(minY, maxY)
+        if (clampedX != params.x || clampedY != params.y) {
+            params.x = clampedX
+            params.y = clampedY
+            runCatching { manager.updateViewLayout(view, params) }
+        }
+    }
+
+    private data class SafeBounds(val width: Int, val top: Int, val bottom: Int)
+
+    private fun visibleScreenBounds(ctx: Context, manager: WindowManager): SafeBounds {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val metrics = runCatching { manager.currentWindowMetrics }.getOrNull()
+            if (metrics != null) {
+                val rect = metrics.bounds
+                val sys = metrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                val imeBottom = metrics.windowInsets.getInsets(WindowInsets.Type.ime()).bottom
+                val bottomLimit = rect.height() - maxOf(sys.bottom, imeBottom)
+                return SafeBounds(
+                    width = (rect.width() - sys.left - sys.right).coerceAtLeast(dp(ctx, 200)),
+                    top = sys.top,
+                    bottom = bottomLimit.coerceAtLeast(sys.top + dp(ctx, 120)),
+                )
+            }
+        }
+        val dm = ctx.resources.displayMetrics
+        val top = statusBarHeightPx(ctx)
+        return SafeBounds(
+            width = dm.widthPixels,
+            top = top,
+            bottom = (dm.heightPixels - dp(ctx, 36)).coerceAtLeast(top + dp(ctx, 120)),
+        )
     }
 
     private fun submitReplyOnMain() {
@@ -484,16 +597,13 @@ class SkydiveHudOverlay(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun installDragGesture(ctx: Context, root: View, screenW: Int, screenH: Int, statusBarH: Int) {
+    private fun installDragGesture(ctx: Context, root: View) {
         val slop = ViewConfiguration.get(ctx).scaledTouchSlop
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0
         var startY = 0
         var dragging = false
-        val minY = statusBarH + dp(ctx, 4)
-        val maxY = (screenH - dp(ctx, 96)).coerceAtLeast(minY)
-        val maxOffsetX = (screenW / 2 - dp(ctx, 48)).coerceAtLeast(0)
 
         root.setOnTouchListener { _, ev ->
             val params = layoutParams ?: return@setOnTouchListener false
@@ -514,6 +624,12 @@ class SkydiveHudOverlay(
                         dragging = true
                     }
                     if (dragging) {
+                        val bounds = visibleScreenBounds(ctx, manager)
+                        val viewW = root.width.takeIf { it > 0 } ?: dp(ctx, 220)
+                        val viewH = root.height.takeIf { it > 0 } ?: dp(ctx, 48)
+                        val minY = bounds.top + dp(ctx, 4)
+                        val maxY = (bounds.bottom - viewH - dp(ctx, 8)).coerceAtLeast(minY)
+                        val maxOffsetX = ((bounds.width - viewW) / 2 - dp(ctx, 8)).coerceAtLeast(0)
                         params.x = (startX + dx.roundToInt()).coerceIn(-maxOffsetX, maxOffsetX)
                         params.y = (startY + dy.roundToInt()).coerceIn(minY, maxY)
                         runCatching { manager.updateViewLayout(root, params) }
@@ -529,6 +645,46 @@ class SkydiveHudOverlay(
                 }
                 else -> false
             }
+        }
+    }
+
+    private class HudContainerLayout(
+        context: Context,
+        private val onBackPressed: () -> Boolean,
+        private val onOutsideTouch: () -> Unit,
+        private val onConfigChanged: () -> Unit,
+    ) : LinearLayout(context) {
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                if (onBackPressed()) return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                onOutsideTouch()
+                return true
+            }
+            return super.onTouchEvent(event)
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            super.onConfigurationChanged(newConfig)
+            onConfigChanged()
+        }
+    }
+
+    private class BackInterceptEditText(
+        context: Context,
+        private val onBackPressed: () -> Boolean,
+    ) : EditText(context) {
+        override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                if (onBackPressed()) return true
+            }
+            return super.onKeyPreIme(keyCode, event)
         }
     }
 

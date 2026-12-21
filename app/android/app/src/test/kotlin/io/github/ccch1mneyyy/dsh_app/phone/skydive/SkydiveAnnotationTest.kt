@@ -117,4 +117,99 @@ class SkydiveAnnotationTest {
         assertEquals(630f, px, 0.01f)
         assertEquals(1400f, py, 0.01f)
     }
+
+    @Test fun decoupledNormalizedCenterAndPixelRadiusMapAccuratelyAcrossViewResolutions() {
+        val store = SkydiveAnnotationStore()
+        // Normalized center (0.5, 0.5) with wire-pixel radius 40.0 on 480x1056 stream (R10).
+        val res = store.applyCommand(
+            commandId = "c_mixed",
+            cmd = SkydiveCommand.DrawCircle(
+                id = "mixed_circle",
+                center = SkydivePoint(0.5, 0.5),
+                radius = 40.0,
+            ),
+            wireW = 480,
+            wireH = 1056,
+        )
+        assertEquals(SkydiveAnnotationStore.ApplyResult.Ok(1, changed = true), res)
+        val circle = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Circle
+        assertTrue(circle.normalizedCenter)
+        assertFalse(circle.normalizedRadius)
+
+        val (cx, cy) = SkydiveAnnotationStore.mapToView(
+            pt = circle.center,
+            normalized = circle.normalizedCenter,
+            wireW = 480,
+            wireH = 1056,
+            viewW = 1260f,
+            viewH = 2800f,
+        )
+        val rPx = SkydiveAnnotationStore.mapRadiusToView(
+            radius = circle.radius,
+            normalizedRadius = circle.normalizedRadius,
+            wireW = 480,
+            wireH = 1056,
+            viewW = 1260f,
+            viewH = 2800f,
+        )
+        // scale = min(1260/480=2.625, 2800/1056=2.6515) = 2.625 -> 40 * 2.625 = 105.0 (NOT 40 * 1260!).
+        assertEquals(630f, cx, 0.01f)
+        assertEquals(1400f, cy, 0.01f)
+        assertEquals(105.0f, rPx, 0.05f)
+
+        // Normalized radius 0.1 scales by min(viewW, viewH) = 1260 -> 126.0.
+        val normR = SkydiveAnnotationStore.mapRadiusToView(
+            radius = 0.1,
+            normalizedRadius = true,
+            wireW = 480,
+            wireH = 1056,
+            viewW = 1260f,
+            viewH = 2800f,
+        )
+        assertEquals(126.0f, normR, 0.05f)
+    }
+
+    @Test fun storeCapsPointCountsAndTextLengthAndEraserBboxFiltersCleanly() {
+        val store = SkydiveAnnotationStore()
+        // R11: 900-point polyline truncated to MAX_POINTS_PER_STROKE (512).
+        val hugePoints = (0 until 900).map { i -> SkydivePoint(10.0 + i * 0.2, 20.0) }
+        val polyRes = store.applyCommand(
+            commandId = "p_huge",
+            cmd = SkydiveCommand.DrawPolyline(id = "huge", points = hugePoints),
+            wireW = 480,
+            wireH = 1056,
+        )
+        assertTrue(polyRes is SkydiveAnnotationStore.ApplyResult.Ok)
+        val poly = store.snapshot().first.single() as SkydiveAnnotationStore.DrawableItem.Polyline
+        assertEquals(SkydiveAnnotationStore.MAX_POINTS_PER_STROKE, poly.points.size)
+
+        // R11: 900-char label truncated to MAX_TEXT_CHARS (512).
+        val farLabelRes = store.applyCommand(
+            commandId = "l_huge",
+            cmd = SkydiveCommand.DrawLabel(id = "far_lbl", at = SkydivePoint(400.0, 900.0), text = "A".repeat(900)),
+            wireW = 480,
+            wireH = 1056,
+        )
+        assertTrue(farLabelRes is SkydiveAnnotationStore.ApplyResult.Ok)
+        val lbl = store.snapshot().first.last() as SkydiveAnnotationStore.DrawableItem.Label
+        assertEquals(SkydiveAnnotationStore.MAX_TEXT_CHARS, lbl.text.length)
+
+        // Lock-free bbox-filtered eraser near (12, 20) removes polyline while keeping distant label at (400, 900).
+        val eraseRes = store.applyCommand(
+            commandId = "e_1",
+            cmd = SkydiveCommand.DrawInk(
+                id = null,
+                tool = "eraser",
+                gesture = "stroke",
+                color = null,
+                size = 20.0,
+                points = (0 until 250).map { SkydivePoint(12.0, 20.0) },
+                text = null,
+            ),
+            wireW = 480,
+            wireH = 1056,
+        )
+        assertEquals(SkydiveAnnotationStore.ApplyResult.Ok(1, changed = true), eraseRes)
+        assertEquals("far_lbl", store.snapshot().first.single().id)
+    }
 }

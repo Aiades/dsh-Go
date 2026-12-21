@@ -521,4 +521,27 @@ class SkydiveProtocolTest {
         assertEquals(1056, stats.height)
         assertEquals(15.0, stats.recentFps, 0.0)
     }
+
+    @Test fun parseServerEventCapsDrawingPointsAndTextLengths() {
+        val manyPts = (0 until 700).joinToString(",") { i -> """{"x":$i,"y":10}""" }
+        val eraserPts = (0 until 260).joinToString(",") { i -> """{"x":$i,"y":20}""" }
+        val longText = "X".repeat(800)
+        val raw = """
+            {
+              "type": "computer.commands",
+              "updates": [
+                {"op": "ready", "command_id": "d_poly", "command": {"type": "computer.polyline", "points": [$manyPts]}},
+                {"op": "ready", "command_id": "d_erase", "command": {"type": "computer.ink", "tool": "eraser", "gesture": "stroke", "points": [$eraserPts]}},
+                {"op": "ready", "command_id": "d_lbl", "command": {"type": "computer.label", "at": {"x": 10, "y": 20}, "text": "$longText"}},
+                {"op": "ready", "command_id": "c_cfm", "command": {"type": "computer.confirm", "text": "$longText"}}
+              ]
+            }
+        """.trimIndent()
+        val ev = SkydiveEvents.parseServerEvent(raw) as SkydiveServerEvent.ComputerCommands
+        val byId = ev.updates.associate { it.commandId to it.command }
+        assertEquals(SkydiveEvents.MAX_POINTS_PER_STROKE, (byId["d_poly"] as SkydiveCommand.DrawPolyline).points.size)
+        assertEquals(SkydiveEvents.MAX_ERASER_POINTS, (byId["d_erase"] as SkydiveCommand.DrawInk).points.size)
+        assertEquals(SkydiveEvents.MAX_TEXT_CHARS, (byId["d_lbl"] as SkydiveCommand.DrawLabel).text.length)
+        assertEquals(SkydiveEvents.MAX_TEXT_CHARS, (byId["c_cfm"] as SkydiveCommand.Confirm).text!!.length)
+    }
 }

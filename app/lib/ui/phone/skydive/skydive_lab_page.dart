@@ -348,7 +348,8 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
           onToggleSpeakerMute: () => unawaited(_ctrl.setSpeakerMuted(!state.speakerMuted)),
           onClearAnnotations: () => unawaited(_ctrl.clearAnnotations()),
           onSendAudioClear: () => unawaited(_ctrl.sendAudioClear()),
-          onResolveConfirm: (approved) => unawaited(_ctrl.resolveConfirm(approved)),
+          onResolveConfirm: (commandId, approved) =>
+              unawaited(_ctrl.resolveConfirm(approved, commandId: commandId)),
           onSendFollowUp: () => unawaited(_sendFollowUp()),
           onHandoff: () => unawaited(_ctrl.handoffToMain()),
         ),
@@ -715,13 +716,15 @@ class _ChannelVoiceSection extends StatelessWidget {
               child: ListPageRow(
                 icon: AppIcons.readScreen,
                 title: '屏幕画图与标记',
-                subtitle: '允许模型在屏幕透明层实时画框、手绘笔迹与文字注记',
+                subtitle: state.sessionActive
+                    ? '会话运行中，停止后可切换'
+                    : '允许模型在屏幕透明层实时画框、手绘笔迹与文字注记',
                 subtitleMaxLines: 2,
-                onTap: () => onToggleDrawing(!state.drawingEnabled),
+                onTap: state.sessionActive ? null : () => onToggleDrawing(!state.drawingEnabled),
                 trailing: Switch(
                   key: const ValueKey('skydive-drawing-switch'),
                   value: state.drawingEnabled,
-                  onChanged: feelToggle(onToggleDrawing),
+                  onChanged: state.sessionActive ? null : feelToggle(onToggleDrawing),
                 ),
               ),
             ),
@@ -729,17 +732,19 @@ class _ChannelVoiceSection extends StatelessWidget {
               child: ListPageRow(
                 icon: AppIcons.dndMode,
                 title: '跨应用悬浮互动胶囊',
-                subtitle: native.overlayMode == 'accessibility'
+                subtitle: state.sessionActive
+                    ? '会话运行中，停止后可切换'
+                    : native.overlayMode == 'accessibility'
                     ? '已就绪（无障碍透明层）· 任意应用上方实时字幕与快捷回复'
                     : native.overlayMode == 'application'
                     ? '已就绪（系统悬浮窗）· 任意应用上方实时字幕与快捷回复'
                     : '在任意应用上方展示实时状态、快捷打字追问与确认操作',
                 subtitleMaxLines: 2,
-                onTap: () => onToggleOverlay(!state.overlayEnabled),
+                onTap: state.sessionActive ? null : () => onToggleOverlay(!state.overlayEnabled),
                 trailing: Switch(
                   key: const ValueKey('skydive-overlay-switch'),
                   value: state.overlayEnabled,
-                  onChanged: feelToggle(onToggleOverlay),
+                  onChanged: state.sessionActive ? null : feelToggle(onToggleOverlay),
                 ),
               ),
             ),
@@ -868,7 +873,7 @@ class _LiveControlSection extends StatelessWidget {
   final VoidCallback onToggleSpeakerMute;
   final VoidCallback onClearAnnotations;
   final VoidCallback onSendAudioClear;
-  final ValueChanged<bool> onResolveConfirm;
+  final void Function(String commandId, bool approved) onResolveConfirm;
   final VoidCallback onSendFollowUp;
   final VoidCallback onHandoff;
 
@@ -993,7 +998,7 @@ class _LiveControlSection extends StatelessWidget {
                               children: [
                                 FilledButton.tonal(
                                   key: const ValueKey('skydive-confirm-deny'),
-                                  onPressed: () => onResolveConfirm(false),
+                                  onPressed: () => onResolveConfirm(confirm.commandId, false),
                                   style: _capsuleButtonStyle(
                                     compact: true,
                                     backgroundColor: colors.dangerContainer,
@@ -1004,7 +1009,7 @@ class _LiveControlSection extends StatelessWidget {
                                 const SizedBox(width: 8),
                                 FilledButton(
                                   key: const ValueKey('skydive-confirm-allow'),
-                                  onPressed: () => onResolveConfirm(true),
+                                  onPressed: () => onResolveConfirm(confirm.commandId, true),
                                   style: _capsuleButtonStyle(compact: true),
                                   child: const Text('允许继续'),
                                 ),

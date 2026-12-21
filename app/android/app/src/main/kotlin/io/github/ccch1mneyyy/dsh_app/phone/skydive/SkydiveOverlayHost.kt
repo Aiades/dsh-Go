@@ -24,13 +24,20 @@ class SkydiveOverlayHost(private val appContext: Context) {
         val windowManager: WindowManager,
     )
 
-    fun resolveTarget(): OverlayTarget? {
+    fun resolveTarget(): OverlayTarget? = resolveTargets().firstOrNull()
+
+    /**
+     * Returns candidate overlay targets in priority order so callers can seamlessly fall back
+     * from `TYPE_ACCESSIBILITY_OVERLAY` to `TYPE_APPLICATION_OVERLAY` if `addView` throws.
+     */
+    fun resolveTargets(): List<OverlayTarget> {
+        val out = ArrayList<OverlayTarget>(2)
         val svc = PhoneA11yService.instance
         if (svc != null) {
             val ctx = runCatching { svc.overlayWindowContext() }.getOrNull() ?: svc
             val wm = ctx.getSystemService(WindowManager::class.java)
             if (wm != null) {
-                return OverlayTarget(
+                out += OverlayTarget(
                     mode = MODE_ACCESSIBILITY,
                     windowType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                     windowContext = ctx,
@@ -48,7 +55,7 @@ class SkydiveOverlayHost(private val appContext: Context) {
                 } else {
                     WindowManager.LayoutParams.TYPE_PHONE
                 }
-                return OverlayTarget(
+                out += OverlayTarget(
                     mode = MODE_APPLICATION,
                     windowType = windowType,
                     windowContext = appContext,
@@ -56,7 +63,7 @@ class SkydiveOverlayHost(private val appContext: Context) {
                 )
             }
         }
-        return null
+        return out
     }
 
     fun canDrawOverlays(): Boolean =

@@ -956,13 +956,106 @@ void main() {
       expect(st.phase, 'streaming');
 
       // Resolving confirm & clearing annotations forward to channel and update state.
-      expect(await ctrl.resolveConfirm(true), isTrue);
+      expect(await ctrl.resolveConfirm(true, commandId: 'cfm_7'), isTrue);
       expect(fakeChannel.resolvedConfirms, [('cfm_7', true)]);
       expect(container.read(skydiveStateProvider).pendingConfirm, isNull);
 
       expect(await ctrl.clearAnnotations(), isTrue);
       expect(fakeChannel.clearAnnotationsCount, 1);
       expect(container.read(skydiveStateProvider).drawingCount, 0);
+    });
+
+    test('stale resolveConfirm(commandId) completing late never clears newer confirm request (R12)', () async {
+      final events = StreamController<SkydiveEvent>.broadcast();
+      addTearDown(events.close);
+      final resolveGate = Completer<bool>();
+      final fakeChannel = _StreamSkydiveChannel(events.stream, nextResolveFuture: resolveGate.future);
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(
+            SkydiveAuthService(
+              store: _MemoryCredStore(
+                const SkydiveCredentials(
+                  accessToken: 'tok_r12',
+                  accountId: 'acct_r12',
+                  email: 'r12@example.com',
+                  planType: 'pro',
+                  expiresAt: 9999999999,
+                ),
+              ),
+              nowUnixSecs: () => 1000,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.refreshStatus();
+
+      events.add(const SkydiveConfirmRequestEvent(commandId: 'cfm_old', prompt: '旧确认请求'));
+      await Future<void>.delayed(Duration.zero);
+      expect(container.read(skydiveStateProvider).pendingConfirm?.commandId, 'cfm_old');
+
+      // Start resolving cfm_old asynchronously while a newer cfm_new arrives before completion.
+      final pendingCall = ctrl.resolveConfirm(true, commandId: 'cfm_old');
+      events.add(const SkydiveConfirmRequestEvent(commandId: 'cfm_new', prompt: '新确认请求'));
+      await Future<void>.delayed(Duration.zero);
+      expect(container.read(skydiveStateProvider).pendingConfirm?.commandId, 'cfm_new');
+
+      resolveGate.complete(true);
+      expect(await pendingCall, isTrue);
+      expect(fakeChannel.resolvedConfirms, [('cfm_old', true)]);
+      // Newer confirm MUST stay visible!
+      expect(container.read(skydiveStateProvider).pendingConfirm?.commandId, 'cfm_new');
+    });
+
+    test('drawing & overlay preference setters lock while session is active (R15)', () async {
+      final events = StreamController<SkydiveEvent>.broadcast();
+      addTearDown(events.close);
+      final fakeChannel = _StreamSkydiveChannel(events.stream);
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(
+            SkydiveAuthService(
+              store: _MemoryCredStore(
+                const SkydiveCredentials(
+                  accessToken: 'tok_r15',
+                  accountId: 'acct_r15',
+                  email: 'r15@example.com',
+                  planType: 'pro',
+                  expiresAt: 9999999999,
+                ),
+              ),
+              nowUnixSecs: () => 1000,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.refreshStatus();
+      expect(container.read(skydiveStateProvider).drawingEnabled, isTrue);
+      expect(container.read(skydiveStateProvider).overlayEnabled, isTrue);
+
+      events.add(const SkydivePhaseEvent(phase: 'streaming'));
+      await Future<void>.delayed(Duration.zero);
+      expect(container.read(skydiveStateProvider).sessionActive, isTrue);
+
+      await ctrl.setDrawingEnabled(false);
+      await ctrl.setOverlayEnabled(false);
+      expect(container.read(skydiveStateProvider).drawingEnabled, isTrue);
+      expect(container.read(skydiveStateProvider).overlayEnabled, isTrue);
+
+      events.add(const SkydiveStoppedEvent(reason: 'user_stopped'));
+      await Future<void>.delayed(Duration.zero);
+      await ctrl.setDrawingEnabled(false);
+      await ctrl.setOverlayEnabled(false);
+      expect(container.read(skydiveStateProvider).drawingEnabled, isFalse);
+      expect(container.read(skydiveStateProvider).overlayEnabled, isFalse);
     });
   });
 }
@@ -1064,9 +1157,10 @@ class _CountingStartSkydiveChannel extends SkydiveChannel {
 }
 
 class _StreamSkydiveChannel extends SkydiveChannel {
-  _StreamSkydiveChannel(this._stream);
+  _StreamSkydiveChannel(this._stream, {this.nextResolveFuture});
 
   final Stream<SkydiveEvent> _stream;
+  final Future<bool>? nextResolveFuture;
   final List<(String, bool)> resolvedConfirms = [];
   int clearAnnotationsCount = 0;
 
@@ -1085,6 +1179,9 @@ class _StreamSkydiveChannel extends SkydiveChannel {
   @override
   Future<bool> resolveConfirm({required String commandId, required bool approved}) async {
     resolvedConfirms.add((commandId, approved));
+    if (nextResolveFuture != null) {
+      return nextResolveFuture!;
+    }
     return true;
   }
 

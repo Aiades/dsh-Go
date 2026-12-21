@@ -322,10 +322,12 @@ void main() {
     expect(find.byKey(const ValueKey('skydive-mic-mute-button')), findsOneWidget);
     expect(find.byKey(const ValueKey('skydive-speaker-mute-button')), findsOneWidget);
 
-    // While session is active, voice & playback preference switches are locked to prevent state mismatch.
+    // While session is active, voice, playback, drawing & overlay switches are locked to prevent state mismatch (R15).
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-switch'))).onChanged, isNull);
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-playback-switch'))).onChanged, isNull);
-    expect(find.text('会话运行中，停止后可切换'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-drawing-switch'))).onChanged, isNull);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-overlay-switch'))).onChanged, isNull);
+    expect(find.text('会话运行中，停止后可切换'), findsNWidgets(3));
 
     await tester.tap(find.byKey(const ValueKey('skydive-mic-mute-button')));
     await tester.pumpAndSettle();
@@ -341,8 +343,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(channel.stopCalls, 1);
 
-    // After stopping, voice switches unlock again.
+    // After stopping, voice, drawing & overlay switches unlock again.
     expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-voice-switch'))).onChanged, isNotNull);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-drawing-switch'))).onChanged, isNotNull);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-overlay-switch'))).onChanged, isNotNull);
   });
 
   testWidgets('paste callback sheet disposes controller cleanly across exit animation without error', (tester) async {

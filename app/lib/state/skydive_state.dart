@@ -660,11 +660,13 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   Future<void> setDrawingEnabled(bool enabled) async {
+    if (state.sessionActive || _startingSession) return;
     state = state.copyWith(drawingEnabled: enabled);
     await _savePref((prefs) => prefs.setBool(_prefDrawingEnabled, enabled));
   }
 
   Future<void> setOverlayEnabled(bool enabled) async {
+    if (state.sessionActive || _startingSession) return;
     state = state.copyWith(overlayEnabled: enabled);
     await _savePref((prefs) => prefs.setBool(_prefOverlayEnabled, enabled));
   }
@@ -769,11 +771,11 @@ class SkydiveController extends Notifier<SkydiveState> {
     return ok;
   }
 
-  Future<bool> resolveConfirm(bool approved) async {
-    final pending = state.pendingConfirm;
-    if (pending == null) return false;
-    final ok = await _channel.resolveConfirm(commandId: pending.commandId, approved: approved);
-    if (ok && ref.mounted) {
+  Future<bool> resolveConfirm(bool approved, {String? commandId}) async {
+    final targetId = (commandId != null && commandId.isNotEmpty) ? commandId : state.pendingConfirm?.commandId;
+    if (targetId == null || targetId.isEmpty) return false;
+    final ok = await _channel.resolveConfirm(commandId: targetId, approved: approved);
+    if (ok && ref.mounted && state.pendingConfirm?.commandId == targetId) {
       state = state.copyWith(pendingConfirm: null);
     }
     return ok;

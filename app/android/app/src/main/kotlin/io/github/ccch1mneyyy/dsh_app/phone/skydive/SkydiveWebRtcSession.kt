@@ -72,9 +72,13 @@ class SkydiveWebRtcSession(
     private val dcOpenNotified = AtomicBoolean(false)
     private val dcClosedNotified = AtomicBoolean(false)
     private val emitLock = Any()
-    // Disjoint from emitLock and never taken on signaling_thread; serializes audio/playout
-    // calls against native disposal and audio focus teardown.
+    // Strictly disjoint leaf locks (never nested with one another, never acquired on signaling_thread):
+    // - dataChannelLock serializes DataChannel send/bufferedAmount against close/dispose (R8).
+    // - audioControlLock serializes ADM mute/focus against ADM release and focus abandon (R1).
+    // - playoutLock serializes PeerConnection playout toggles against PeerConnection close/dispose (R1).
+    private val dataChannelLock = Any()
     private val audioControlLock = Any()
+    private val playoutLock = Any()
 
     private val packer = H264AnnexBPacker()
     private val latestFrame = AtomicReference<PackedFrame?>(null)
@@ -248,9 +252,10 @@ class SkydiveWebRtcSession(
 
             val offer = awaitCreateOffer(pc)
             iceGatheringLatch = CountDownLatch(1)
+            check(!closed.get()) { "SkydiveWebRtcSession closed before ICE gathering" }
             awaitSetLocalDescription(pc, offer)
 
-            if (pc.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
+            if (!closed.get() && pc.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
                 iceGatheringLatch.await(iceGatherTimeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
             }
 
@@ -292,22 +297,20 @@ class SkydiveWebRtcSession(
         emitPackedFrame(frame)
     }
 
-    fun sendDataChannelText(json: String): Boolean {
+    fun sendDataChannelText(json: String): Boolean = synchronized(dataChannelLock) {
         if (closed.get()) return false
         val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        val bytes = json.toByteArray(Charsets.UTF_8)
-        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        runCatching {
+            if (dc.state() != DataChannel.State.OPEN) return false
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        }.getOrDefault(false)
     }
 
-    fun bufferedAmount(): Long {
+    fun bufferedAmount(): Long = synchronized(dataChannelLock) {
         if (closed.get()) return 0L
         val dc = dataChannel ?: return 0L
-        return try {
-            dc.bufferedAmount()
-        } catch (_: Throwable) {
-            0L
-        }
+        runCatching { dc.bufferedAmount() }.getOrDefault(0L)
     }
 
     data class NetworkStats(
@@ -319,56 +322,58 @@ class SkydiveWebRtcSession(
 
     fun collectNetworkStats(timeoutMs: Long = 1_000L): NetworkStats {
         if (closed.get()) return NetworkStats(rttMs = null, fractionLost = null)
-        val pc = peerConnection ?: return NetworkStats(rttMs = null, fractionLost = null)
         val latch = CountDownLatch(1)
         val result = AtomicReference(NetworkStats(rttMs = null, fractionLost = null))
-        try {
-            pc.getStats { report ->
-                try {
-                    var rttSec: Double? = null
-                    var nominatedRtt = false
-                    var lossFraction: Double? = null
-                    var videoLoss = false
-                    for (stats in report.statsMap.values) {
-                        when (stats.type) {
-                            "candidate-pair" -> {
-                                val curRtt = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
-                                if (curRtt != null && curRtt.isFinite() && curRtt >= 0.0) {
-                                    val state = stats.members["state"] as? String
-                                    val nominated = stats.members["nominated"] as? Boolean ?: false
-                                    if (state == "succeeded" || nominated) {
-                                        rttSec = curRtt
-                                        nominatedRtt = true
-                                    } else if (!nominatedRtt && rttSec == null) {
-                                        rttSec = curRtt
+        val dispatched = synchronized(playoutLock) {
+            if (closed.get()) return NetworkStats(rttMs = null, fractionLost = null)
+            val pc = peerConnection ?: return NetworkStats(rttMs = null, fractionLost = null)
+            runCatching {
+                pc.getStats { report ->
+                    try {
+                        var rttSec: Double? = null
+                        var nominatedRtt = false
+                        var lossFraction: Double? = null
+                        var videoLoss = false
+                        for (stats in report.statsMap.values) {
+                            when (stats.type) {
+                                "candidate-pair" -> {
+                                    val curRtt = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
+                                    if (curRtt != null && curRtt.isFinite() && curRtt >= 0.0) {
+                                        val state = stats.members["state"] as? String
+                                        val nominated = stats.members["nominated"] as? Boolean ?: false
+                                        if (state == "succeeded" || nominated) {
+                                            rttSec = curRtt
+                                            nominatedRtt = true
+                                        } else if (!nominatedRtt && rttSec == null) {
+                                            rttSec = curRtt
+                                        }
                                     }
                                 }
-                            }
-                            "remote-inbound-rtp" -> {
-                                val kind = (stats.members["kind"] as? String)
-                                    ?: (stats.members["mediaType"] as? String)
-                                val rawLoss = (stats.members["fractionLost"] as? Number)?.toDouble()
-                                if (rawLoss != null && rawLoss.isFinite() && rawLoss >= 0.0) {
-                                    val clamped = rawLoss.coerceIn(0.0, 1.0)
-                                    if (kind.equals("video", ignoreCase = true)) {
-                                        lossFraction = clamped
-                                        videoLoss = true
-                                    } else if (!videoLoss && lossFraction == null) {
-                                        lossFraction = clamped
+                                "remote-inbound-rtp" -> {
+                                    val kind = (stats.members["kind"] as? String)
+                                        ?: (stats.members["mediaType"] as? String)
+                                    val rawLoss = (stats.members["fractionLost"] as? Number)?.toDouble()
+                                    if (rawLoss != null && rawLoss.isFinite() && rawLoss >= 0.0) {
+                                        val clamped = rawLoss.coerceIn(0.0, 1.0)
+                                        if (kind.equals("video", ignoreCase = true)) {
+                                            lossFraction = clamped
+                                            videoLoss = true
+                                        } else if (!videoLoss && lossFraction == null) {
+                                            lossFraction = clamped
+                                        }
                                     }
                                 }
                             }
                         }
+                        result.set(NetworkStats(rttMs = rttSec?.times(1000.0), fractionLost = lossFraction))
+                    } finally {
+                        latch.countDown()
                     }
-                    result.set(NetworkStats(rttMs = rttSec?.times(1000.0), fractionLost = lossFraction))
-                } finally {
-                    latch.countDown()
                 }
-            }
-            latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-        } catch (_: Throwable) {
-            return NetworkStats(rttMs = null, fractionLost = null)
+            }.isSuccess
         }
+        if (!dispatched) return NetworkStats(rttMs = null, fractionLost = null)
+        runCatching { latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) }
         return result.get()
     }
 
@@ -402,22 +407,38 @@ class SkydiveWebRtcSession(
     /**
      * Toggles remote model voice playout (speaker mute + PeerConnection audio playout).
      */
-    fun setSpeakerMuted(muted: Boolean): Boolean = synchronized(audioControlLock) {
-        if (closed.get() || !voiceEnabledFlag) return false
-        val adm = audioDeviceModule
-        val pc = peerConnection
-        if (adm == null && pc == null) return false
-        val admOk = adm == null || runCatching { adm.setSpeakerMute(muted) }.isSuccess
-        val pcOk = pc == null || runCatching { pc.setAudioPlayout(!muted) }.isSuccess
+    fun setSpeakerMuted(muted: Boolean): Boolean {
+        var hasTarget = false
+        val admOk = synchronized(audioControlLock) {
+            if (closed.get() || !voiceEnabledFlag) return false
+            val adm = audioDeviceModule
+            if (adm != null) {
+                hasTarget = true
+                runCatching { adm.setSpeakerMute(muted) }.isSuccess
+            } else {
+                true
+            }
+        }
+        val pcOk = synchronized(playoutLock) {
+            if (closed.get() || !voiceEnabledFlag) return false
+            val pc = peerConnection
+            if (pc != null) {
+                hasTarget = true
+                runCatching { pc.setAudioPlayout(!muted) }.isSuccess
+            } else {
+                true
+            }
+        }
+        if (!hasTarget) return false
         if (admOk && pcOk) speakerMutedFlag = muted
-        admOk && pcOk
+        return admOk && pcOk
     }
 
     /**
      * Flushes stale remote voice playout buffers on server/user `audio_clear` while preserving
-     * the user's current speaker-mute setting.
+     * the user's current speaker-mute setting. Must never be called synchronously on signaling_thread.
      */
-    fun clearAudioPlayout(): Boolean = synchronized(audioControlLock) {
+    fun clearAudioPlayout(): Boolean = synchronized(playoutLock) {
         if (closed.get() || !voiceEnabledFlag) return false
         val pc = peerConnection ?: return false
         val offOk = runCatching { pc.setAudioPlayout(false) }.isSuccess
@@ -508,29 +529,39 @@ class SkydiveWebRtcSession(
             packer.reset()
         }
 
-        // Dispose native libwebrtc objects outside emitLock so signaling_thread callbacks
-        // (onConnectionChange / onStateChange -> onTransportConnected) cannot ABBA-deadlock,
-        // while serializing against setMicMuted/setSpeakerMuted/requestVoiceAudioFocus via audioControlLock.
+        // Dispose native libwebrtc objects with strictly disjoint leaf locks so signaling_thread
+        // callbacks cannot ABBA-deadlock with teardown while send/bufferedAmount/mute/playout calls
+        // remain race-free against native disposal.
         runCatching { keepaliveToStop?.shutdownNow() }
 
-        synchronized(audioControlLock) {
+        // 1. Detach DC observer outside every lock so signaling_thread drains freely.
+        dcToClose?.let { dc ->
+            runCatching { dc.unregisterObserver() }
+        }
+        // 2. Serialize DC close/dispose against sendDataChannelText/bufferedAmount.
+        synchronized(dataChannelLock) {
             dcToClose?.let { dc ->
-                runCatching { dc.unregisterObserver() }
                 runCatching { dc.close() }
                 runCatching { dc.dispose() }
             }
+        }
+        // 3. Serialize PeerConnection close/dispose against playout toggles (never nested with audioControlLock).
+        synchronized(playoutLock) {
             pcToClose?.let { pc ->
                 runCatching { pc.close() }
                 runCatching { pc.dispose() }
             }
-            vTrack?.let { runCatching { it.dispose() } }
-            vSource?.let { runCatching { it.dispose() } }
-            aTrack?.let { runCatching { it.dispose() } }
-            aSource?.let { runCatching { it.dispose() } }
-            encFactory?.let { runCatching { it.releaseResources() } }
-            adm?.let { runCatching { it.release() } }
-            pcFactory?.let { runCatching { it.dispose() } }
+        }
+        // 4. Dispose tracks, sources, and encoder factory outside locks.
+        vTrack?.let { runCatching { it.dispose() } }
+        vSource?.let { runCatching { it.dispose() } }
+        aTrack?.let { runCatching { it.dispose() } }
+        aSource?.let { runCatching { it.dispose() } }
+        encFactory?.let { runCatching { it.releaseResources() } }
 
+        // 5. Serialize ADM release and audio focus teardown against mic/speaker ADM mute calls.
+        synchronized(audioControlLock) {
+            adm?.let { runCatching { it.release() } }
             val focusToAbandon = audioFocusRequest
             val amToAbandon = audioManager
             audioFocusRequest = null
@@ -539,6 +570,7 @@ class SkydiveWebRtcSession(
                 runCatching { amToAbandon?.abandonAudioFocusRequest(focusToAbandon) }
             }
         }
+        pcFactory?.let { runCatching { it.dispose() } }
     }
 
     private fun emitPackedFrame(packed: PackedFrame) {
@@ -738,7 +770,7 @@ class SkydiveWebRtcSession(
 
         override fun onStateChange() {
             if (closed.get()) return
-            val state = dataChannel?.state() ?: return
+            val state = runCatching { dataChannel?.state() }.getOrNull() ?: return
             when (state) {
                 DataChannel.State.OPEN -> {
                     onTransportConnected()

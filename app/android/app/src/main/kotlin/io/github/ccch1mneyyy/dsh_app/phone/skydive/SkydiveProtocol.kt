@@ -440,6 +440,10 @@ data class SkydiveCommandResult(
 }
 
 object SkydiveEvents {
+    const val MAX_POINTS_PER_STROKE = 512
+    const val MAX_TEXT_CHARS = 512
+    const val MAX_ERASER_POINTS = 128
+
     private val PREVIEW_OPS = setOf("begin", "delta", "cancelled", "cancel")
 
     fun parseServerEvent(rawJson: String): SkydiveServerEvent {
@@ -458,7 +462,7 @@ object SkydiveEvents {
             "computer.commands" -> parseComputerCommands(root)
             "computer.label.updated" -> SkydiveServerEvent.ComputerLabelUpdated(
                 labelId = asStringOrNumber(root["label_id"]),
-                title = root["title"] as? String,
+                title = (root["title"] as? String)?.take(MAX_TEXT_CHARS),
             )
             "audio_clear" -> SkydiveServerEvent.AudioClear
             "computer.safety.started" -> SkydiveServerEvent.SafetyStarted
@@ -631,14 +635,14 @@ object SkydiveEvents {
                 val cmdMap = item["command"] as? Map<*, *>
                 val commandType = (item["command_type"] as? String)
                     ?: (cmdMap?.get("type") as? String)
-                val previewText = asStringOrJson(item["preview"])
+                val previewText = asStringOrJson(item["preview"])?.take(MAX_TEXT_CHARS)
                 val field = item["field"] as? String
                 val rawAppend = item["append"]
                 var appendText: String? = null
                 var appendPoints: List<SkydivePoint> = emptyList()
                 when (rawAppend) {
-                    is String -> appendText = rawAppend
-                    is List<*> -> appendPoints = parsePointList(rawAppend)
+                    is String -> appendText = rawAppend.take(MAX_TEXT_CHARS)
+                    is List<*> -> appendPoints = parsePointList(rawAppend, MAX_POINTS_PER_STROKE)
                 }
                 previewUpdates += SkydivePreviewUpdate(
                     op = op,
@@ -792,7 +796,7 @@ object SkydiveEvents {
             }
             "polyline" -> SkydiveCommand.DrawPolyline(
                 id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
-                points = parsePointList(cmd["points"] as? List<*>),
+                points = parsePointList(cmd["points"] as? List<*>, MAX_POINTS_PER_STROKE),
                 style = parseStyle(cmd["style"]),
             )
             "platter" -> {
@@ -804,7 +808,7 @@ object SkydiveEvents {
                     id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
                     at = at,
                     size = parseSize(cmd["size"]),
-                    text = (cmd["text"] as? String) ?: (cmd["title"] as? String),
+                    text = ((cmd["text"] as? String) ?: (cmd["title"] as? String))?.take(MAX_TEXT_CHARS),
                     style = parseStyle(cmd["style"]),
                 )
             }
@@ -813,7 +817,7 @@ object SkydiveEvents {
                     ?: parsePoint(cmd["origin"])
                     ?: pointFromXY(cmd["x"], cmd["y"])
                     ?: SkydivePoint(40.0, 40.0)
-                val text = (cmd["text"] as? String) ?: (cmd["title"] as? String) ?: ""
+                val text = ((cmd["text"] as? String) ?: (cmd["title"] as? String) ?: "").take(MAX_TEXT_CHARS)
                 SkydiveCommand.DrawLabel(
                     id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
                     at = at,
@@ -826,9 +830,9 @@ object SkydiveEvents {
 
             // Interactive control & task lifecycle commands
             "confirm" -> SkydiveCommand.Confirm(
-                text = (cmd["text"] as? String)
+                text = ((cmd["text"] as? String)
                     ?: (cmd["title"] as? String)
-                    ?: (cmd["prompt"] as? String),
+                    ?: (cmd["prompt"] as? String))?.take(MAX_TEXT_CHARS),
             )
             "confirm.cancel" -> SkydiveCommand.CancelConfirmation
             "hangup" -> SkydiveCommand.Hangup
@@ -857,8 +861,9 @@ object SkydiveEvents {
             .trim().lowercase(Locale.ROOT)
         val color = (src["color"] as? String) ?: (cmd["color"] as? String)
         val size = asDouble(src["size"]) ?: asDouble(cmd["size"])
-        val points = parsePointList((src["points"] as? List<*>) ?: (cmd["points"] as? List<*>))
-        val text = (src["text"] as? String) ?: (cmd["text"] as? String)
+        val maxPts = if (tool == "eraser") MAX_ERASER_POINTS else MAX_POINTS_PER_STROKE
+        val points = parsePointList((src["points"] as? List<*>) ?: (cmd["points"] as? List<*>), maxPts)
+        val text = ((src["text"] as? String) ?: (cmd["text"] as? String))?.take(MAX_TEXT_CHARS)
         return SkydiveCommand.DrawInk(
             id = cmd["drawing_id"] as? String ?: cmd["id"] as? String,
             tool = tool,
@@ -903,10 +908,12 @@ object SkydiveEvents {
         else -> null
     }
 
-    private fun parsePointList(raw: List<*>?): List<SkydivePoint> {
-        if (raw.isNullOrEmpty()) return emptyList()
-        val out = ArrayList<SkydivePoint>(raw.size)
+    private fun parsePointList(raw: List<*>?, limit: Int = MAX_POINTS_PER_STROKE): List<SkydivePoint> {
+        if (raw.isNullOrEmpty() || limit <= 0) return emptyList()
+        val cap = minOf(raw.size, limit)
+        val out = ArrayList<SkydivePoint>(cap)
         for (item in raw) {
+            if (out.size >= limit) break
             parsePoint(item)?.let { out += it }
         }
         return out
