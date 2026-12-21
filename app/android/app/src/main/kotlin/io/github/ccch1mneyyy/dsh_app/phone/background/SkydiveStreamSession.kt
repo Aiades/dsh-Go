@@ -564,9 +564,10 @@ internal class SkydiveStreamSession(private val context: Context) {
                 val y0 = request.getInt(Proto.Y)
                 val x1 = request.getInt(Proto.X2)
                 val y1 = request.getInt(Proto.Y2)
-                val dur = request.getLong(Proto.DURATION_MS, 180L)
+                val dur = request.getLong(Proto.DURATION_MS, 240L)
                 val easeOut = request.getBoolean(Proto.SKYDIVE_EASE_OUT, false)
-                injectSwipe(dispId, x0, y0, x1, y1, dur, easeOut, gen)
+                val settleHoldMs = request.getLong(Proto.SKYDIVE_SETTLE_HOLD_MS, 0L).coerceIn(0L, 400L)
+                injectSwipe(dispId, x0, y0, x1, y1, dur, easeOut, settleHoldMs, gen)
             }
             "pinch" -> {
                 val cx = request.getInt(Proto.SKYDIVE_CX)
@@ -880,24 +881,24 @@ internal class SkydiveStreamSession(private val context: Context) {
         y1: Int,
         durationMs: Long,
         easeOut: Boolean,
+        settleHoldMs: Long,
         gen: Long,
     ) {
         val down = SystemClock.uptimeMillis()
         if (easeOut) {
-            val dur = durationMs.coerceIn(120L, 250L)
-            val steps = (dur / 14L).toInt().coerceIn(8, 18)
+            val dur = durationMs.coerceIn(140L, 1_500L)
+            val steps = (dur / 12L).toInt().coerceIn(10, 40)
             val stepMs = (dur / steps).coerceAtLeast(8L)
             sendSingleMotion(displayId, MotionEvent.ACTION_DOWN, x0.toFloat(), y0.toFloat(), down)
-            sleepChecked(maxOf(stepMs, 24L), gen)
+            sleepChecked(maxOf(stepMs, 16L), gen)
             for (i in 1..steps) {
                 val t = i.toDouble() / steps.toDouble()
                 val ease = 1.0 - (1.0 - t).pow(3.0)
                 val px = (x0 + (x1 - x0) * ease).toFloat()
                 val py = (y0 + (y1 - y0) * ease).toFloat()
                 sendSingleMotion(displayId, MotionEvent.ACTION_MOVE, px, py, down)
-                sleepChecked(stepMs, gen)
+                if (i < steps) sleepChecked(stepMs, gen)
             }
-            sendSingleMotion(displayId, MotionEvent.ACTION_UP, x1.toFloat(), y1.toFloat(), down)
         } else {
             val dur = durationMs.coerceIn(50L, 3_000L)
             val steps = if (dur <= 200L) 10 else (dur / 15L).toInt().coerceIn(8, 30)
@@ -911,8 +912,16 @@ internal class SkydiveStreamSession(private val context: Context) {
                 sendSingleMotion(displayId, MotionEvent.ACTION_MOVE, px, py, down)
             }
             sleepChecked(stepMs, gen)
-            sendSingleMotion(displayId, MotionEvent.ACTION_UP, x1.toFloat(), y1.toFloat(), down)
         }
+        // Zero-fling anchor hold: flush Android VelocityTracker's trailing window to 0 px/s before ACTION_UP.
+        if (settleHoldMs > 0L) {
+            val hold = settleHoldMs.coerceIn(20L, 400L)
+            val half = (hold / 2L).coerceAtLeast(15L)
+            sleepChecked(half, gen)
+            sendSingleMotion(displayId, MotionEvent.ACTION_MOVE, x1.toFloat(), y1.toFloat(), down)
+            sleepChecked((hold - half).coerceAtLeast(15L), gen)
+        }
+        sendSingleMotion(displayId, MotionEvent.ACTION_UP, x1.toFloat(), y1.toFloat(), down)
     }
 
     private fun injectPinch(

@@ -282,6 +282,7 @@ object Proto {
     const val SKYDIVE_ACTION = "skydiveAction"
     const val SKYDIVE_KEY_CODE = "skydiveKeyCode"
     const val SKYDIVE_EASE_OUT = "skydiveEaseOut"
+    const val SKYDIVE_SETTLE_HOLD_MS = "skydiveSettleHoldMs"
     const val SKYDIVE_CX = "skydiveCx"
     const val SKYDIVE_CY = "skydiveCy"
     const val SKYDIVE_START_SPAN = "skydiveStartSpan"

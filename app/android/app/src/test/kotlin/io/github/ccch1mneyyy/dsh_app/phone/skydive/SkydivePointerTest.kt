@@ -34,53 +34,115 @@ class SkydivePointerTest {
         assertEquals(.6f, motion.y, .0001f)
     }
 
-    @Test fun glideAdaptiveDurationAsymmetricCurveAndWristArcProduceOrganicMotion() {
-        // Distance-adaptive duration clamps smoothly between 115ms and 290ms.
-        assertEquals(115L, SkydivePointerMotion.adaptiveDurationMs(0f))
-        val midDur = SkydivePointerMotion.adaptiveDurationMs(0.4f)
-        assertTrue("mid distance duration ($midDur) should fall in (180..240)", midDur in 180L..240L)
-        assertEquals(290L, SkydivePointerMotion.adaptiveDurationMs(1.2f))
-
-        // Asymmetric snap-out curve launches aggressively and decelerates smoothly into 1.0.
-        assertEquals(0f, SkydivePointerMotion.asymmetricCurve(0f), 0.0001f)
-        val q1 = SkydivePointerMotion.asymmetricCurve(0.25f)
-        val q2 = SkydivePointerMotion.asymmetricCurve(0.50f)
-        val q3 = SkydivePointerMotion.asymmetricCurve(0.75f)
-        assertTrue("snap-out curve should cover >60% in first quarter ($q1)", q1 > 0.60f)
-        assertTrue("curve must stay monotonic ($q1 < $q2 < $q3)", q1 < q2 && q2 < q3 && q3 < 1f)
-        assertEquals(1f, SkydivePointerMotion.asymmetricCurve(1f), 0.0001f)
-
-        // Long horizontal move (`dist > 0.08`) bows into a subtle upward wrist arc and outputs velocity.
+    @Test fun c1ContinuousSpringInheritsVelocityInjectsWristArcAndTracksHighFreqTouchMoves() {
         val motion = SkydivePointerMotion()
         motion.snap(0.15f, 0.60f)
-        val dur = motion.glide(now = 1_000L, toX = 0.85f, toY = 0.60f, animate = true)
-        assertTrue(dur in 260L..290L)
-        assertTrue(motion.isArcing)
-        motion.sample(1_000L + dur / 4)
-        assertTrue("mid-glide horizontal velocity should be strongly positive (${motion.vx})", motion.vx > 0.5f)
-        assertTrue("wrist arc should deflect Y subtly off the straight line (${motion.y})", abs(motion.y - 0.60f) > 0.004f)
-        assertEquals(1f, motion.sample(1_000L + dur + 10L), 0.0001f)
-        assertEquals(0.85f, motion.x, 0.001f)
-        assertEquals(0.60f, motion.y, 0.001f)
-        assertEquals(0f, motion.vx, 0.001f)
 
-        // Reduced motion snaps directly without arcing.
-        assertEquals(0L, motion.glide(now = 2_000L, toX = 0.2f, toY = 0.2f, animate = false))
-        assertFalse(motion.isArcing)
-        assertEquals(0.2f, motion.x, 0.0001f)
+        // Long fresh move arcs gently upward and builds positive horizontal velocity.
+        motion.glideTo(0.85f, 0.60f, animate = true)
+        assertTrue(motion.isArcing)
+        var maxYDeviation = 0f
+        repeat(8) {
+            motion.stepDt(1f / 120f)
+            val dev = abs(motion.y - 0.60f)
+            if (dev > maxYDeviation) maxYDeviation = dev
+        }
+        val midX = motion.x
+        val midVx = motion.vx
+        assertTrue("wrist arc should curve off straight line ($maxYDeviation)", maxYDeviation > 0.005f)
+        assertTrue("mid-flight horizontal velocity must be strongly positive ($midVx)", midVx > 1.0f)
+
+        // Retargeting mid-flight inherits exact (x, y) and instantaneous velocity without resetting to 0!
+        motion.glideTo(0.85f, 0.20f, animate = true)
+        assertEquals(midX, motion.x, 0.0001f)
+        assertEquals("C1 velocity continuity: vx must not drop to zero on retarget", midVx, motion.vx, 0.01f)
+
+        // High-frequency TouchMove updates continuously without zeroing velocity.
+        motion.glideTo(0.50f, 0.30f, animate = true, touchFollow = true)
+        repeat(4) { motion.stepDt(1f / 120f) }
+        val followVx = motion.vx
+        val followVy = motion.vy
+        motion.glideTo(0.54f, 0.34f, animate = true, touchFollow = true)
+        assertEquals(followVx, motion.vx, 0.001f)
+        assertEquals(followVy, motion.vy, 0.001f)
+
+        // Converges cleanly to final target.
+        var steps = 0
+        while (motion.stepDt(1f / 120f).moving && steps < 400) steps++
+        assertEquals(0.54f, motion.x, 0.002f)
+        assertEquals(0.34f, motion.y, 0.002f)
+    }
+
+    @Test fun sameTargetMoveThenClickDoesNotInterruptFlightAndTriggersOnlyOnArrival() {
+        val motion = SkydivePointerMotion()
+        motion.snap(0.10f, 0.20f)
+        motion.glideTo(0.80f, 0.70f, animate = true)
+
+        // Fly partway to target.
+        repeat(10) {
+            val res = motion.stepDt(1f / 120f)
+            assertFalse("no click armed yet", res.clickArrived)
+        }
+        val beforeVx = motion.vx
+        val beforeVy = motion.vy
+        val beforeX = motion.x
+
+        // Click arrives at virtually the same target (`dist < 0.018f`): must NOT restart velocity or fire prematurely!
+        motion.glideForClick(0.805f, 0.704f, clickDurationMs = 240L, animate = true)
+        assertEquals(beforeX, motion.x, 0.0001f)
+        assertEquals(beforeVx, motion.vx, 0.0001f)
+        assertEquals(beforeVy, motion.vy, 0.0001f)
+
+        val immediate = motion.stepDt(1f / 120f)
+        assertFalse("click must not fire while cursor is still far from target", immediate.clickArrived)
+
+        // Continue stepping until cursor reaches target -> fires click arrival ONCE at exact target coords.
+        var arrivals = 0
+        var arrivedAtDist = Float.POSITIVE_INFINITY
+        repeat(240) {
+            val res = motion.stepDt(1f / 120f)
+            if (res.clickArrived) {
+                arrivals++
+                arrivedAtDist = kotlin.math.hypot((motion.x - res.clickX).toDouble(), (motion.y - res.clickY).toDouble()).toFloat()
+                assertEquals(0.805f, res.clickX, 0.0001f)
+                assertEquals(0.704f, res.clickY, 0.0001f)
+            }
+        }
+        assertEquals("click arrival must fire exactly once", 1, arrivals)
+        assertTrue("click must trigger only once within arrival radius ($arrivedAtDist)", arrivedAtDist <= SkydivePointerMotion.ARRIVAL_TRIGGER_EPS + 0.005f)
+    }
+
+    @Test fun swipeApproachesWithoutDragLineThenHandsOffWithNonZeroMomentum() {
+        val motion = SkydivePointerMotion()
+        motion.snap(0.10f, 0.15f)
+        motion.startSwipe(fromX = 0.50f, fromY = 0.80f, toX = 0.50f, toY = 0.20f, hasAppeared = true, animate = true)
+        assertFalse("approach stage must not draw drag line", motion.swipeDragging)
+
+        var sawHandoff = false
+        var handoffSpeed = 0f
+        repeat(240) {
+            val res = motion.stepDt(1f / 120f)
+            if (res.swipeJustStarted) {
+                sawHandoff = true
+                handoffSpeed = motion.speed
+                assertTrue(motion.swipeDragging)
+            }
+        }
+        assertTrue("swipe must transition cleanly from approach into drag", sawHandoff)
+        assertTrue("handoff into swipe drag must preserve non-zero launch speed ($handoffSpeed)", handoffSpeed >= 0.4f)
+        assertEquals(0.50f, motion.x, 0.005f)
+        assertEquals(0.20f, motion.y, 0.005f)
     }
 
     @Test fun pointerDynamicsLeanOnSweepWobbleOnBrakeAndBounceOnClick() {
         val dynamics = SkydivePointerDynamics()
 
-        // High-speed rightward sweep leans positively (clamped <= 16°).
         repeat(15) {
             dynamics.step(dtSec = 1f / 120f, vx = 2.4f, moving = true, animate = true)
         }
         assertTrue("moving rightward should lean positively (${dynamics.tiltDeg})", dynamics.tiltDeg > 4f)
         assertTrue("tilt must remain bounded within ±16°", dynamics.tiltDeg <= SkydivePointerDynamics.MAX_TILT_DEG + 4f)
 
-        // Braking to a halt triggers an underdamped counter-swing (wobble past 0°) before settling at 0°.
         var minTilt = dynamics.tiltDeg
         var steps = 0
         while (dynamics.step(dtSec = 1f / 120f, vx = 0f, moving = false, animate = true) && steps < 400) {
@@ -90,9 +152,8 @@ class SkydivePointerTest {
         assertTrue("underdamped spring should counter-swing slightly past 0° on brake ($minTilt)", minTilt < -0.25f)
         assertEquals(0f, dynamics.tiltDeg, 0.1f)
 
-        // Click triggers press-pop scale bounce (`0.84 -> >1.0 -> 1.0`) and subtle tilt pulse.
         dynamics.pulseClick(animate = true)
-        assertEquals(0.84f, dynamics.clickScale, 0.01f)
+        assertEquals(0.85f, dynamics.clickScale, 0.01f)
         var maxScale = 0f
         repeat(120) {
             dynamics.step(dtSec = 1f / 120f, vx = 0f, moving = false, animate = true)
@@ -101,7 +162,6 @@ class SkydivePointerTest {
         assertTrue("click pop should subtly rebound past 1.0 ($maxScale)", maxScale > 1.01f)
         assertEquals(1f, dynamics.clickScale, 0.01f)
 
-        // Reduced motion zeroes tilt and locks scale to 1.0 immediately.
         dynamics.pulseClick(animate = false)
         assertEquals(0f, dynamics.tiltDeg, 0.001f)
         assertEquals(1f, dynamics.clickScale, 0.001f)

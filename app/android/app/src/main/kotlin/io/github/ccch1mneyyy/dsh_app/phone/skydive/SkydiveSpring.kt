@@ -27,6 +27,7 @@ internal data class SpringSpec(
     companion object {
         val SNAPPY = SpringSpec(stiffness = 420f, dampingRatio = 0.82f)
         val CRITICALLY_DAMPED = SpringSpec(stiffness = 340f, dampingRatio = 1.0f)
+        val SUBTITLE_SILK = SpringSpec(stiffness = 295f, dampingRatio = 0.94f)
 
         /**
          * Closed-form unit step response `0 -> 1` at [elapsedSec] for timestamp-driven animations

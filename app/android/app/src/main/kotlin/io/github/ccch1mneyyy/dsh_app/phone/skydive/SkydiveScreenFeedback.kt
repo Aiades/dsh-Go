@@ -1,7 +1,9 @@
 package io.github.ccch1mneyyy.dsh_app.phone.skydive
 
+import android.content.Context
 import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.os.Build
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -67,5 +69,32 @@ internal class SkydiveScreenFeedback(
 
     private fun refreshBeam() {
         beam?.set(on = foreground && streaming && OverlayPrefs.from(prefs).edgeGlow, paused = false)
+    }
+}
+
+/** Hints Android 15/16 LTPO displays to lock high refresh rate (e.g. 120Hz) while actively animating. */
+internal fun View.setHighRefreshHint(active: Boolean) {
+    if (Build.VERSION.SDK_INT >= 35) {
+        requestedFrameRate = if (active) {
+            View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+        } else {
+            View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        }
+    }
+}
+
+/** Requests the display's highest refresh mode on overlay windows so LTPO screens never cap at 60Hz. */
+internal fun WindowManager.LayoutParams.preferHighestRefreshRate(ctx: Context) {
+    val display = if (Build.VERSION.SDK_INT >= 30) {
+        runCatching { ctx.display }.getOrNull()
+    } else {
+        @Suppress("DEPRECATION")
+        (ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
+    } ?: return
+    val maxHz = runCatching {
+        display.supportedModes.maxOfOrNull { it.refreshRate }
+    }.getOrNull() ?: display.refreshRate
+    if (maxHz.isFinite() && maxHz > 60f) {
+        preferredRefreshRate = maxHz
     }
 }

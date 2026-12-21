@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import android.os.Build
 import android.text.TextPaint
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.View
 import android.view.WindowInsets
 import androidx.core.graphics.ColorUtils
@@ -477,13 +478,25 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         color = Color.BLACK
     }
 
-    private val widthSpring = SpringValue(spec = SpringSpec.CRITICALLY_DAMPED, positionEpsilon = 0.4f, velocityEpsilon = 2f)
-    private val heightSpring = SpringValue(spec = SpringSpec.CRITICALLY_DAMPED, positionEpsilon = 0.4f, velocityEpsilon = 2f)
-    private val cornerSpring = SpringValue(spec = SpringSpec.CRITICALLY_DAMPED, positionEpsilon = 0.3f, velocityEpsilon = 1.5f)
-    private val scrollSpring = SpringValue(spec = SpringSpec.CRITICALLY_DAMPED, positionEpsilon = 0.3f, velocityEpsilon = 1.5f)
-    private val ySpring = SpringValue(spec = SpringSpec.CRITICALLY_DAMPED, positionEpsilon = 0.5f, velocityEpsilon = 2.5f)
+    private val widthSpring = SpringValue(spec = SpringSpec.SUBTITLE_SILK, positionEpsilon = 0.4f, velocityEpsilon = 2f)
+    private val heightSpring = SpringValue(spec = SpringSpec.SUBTITLE_SILK, positionEpsilon = 0.4f, velocityEpsilon = 2f)
+    private val cornerSpring = SpringValue(spec = SpringSpec.SUBTITLE_SILK, positionEpsilon = 0.3f, velocityEpsilon = 1.5f)
+    private val scrollSpring = SpringValue(spec = SpringSpec.SUBTITLE_SILK, positionEpsilon = 0.3f, velocityEpsilon = 1.5f)
+    private val ySpring = SpringValue(spec = SpringSpec.SUBTITLE_SILK, positionEpsilon = 0.5f, velocityEpsilon = 2.5f)
     private var springsPrimed = false
-    private var lastFrameMs = 0L
+    private var lastFrameNanos = 0L
+    private var pendingDtSec = 0.0083f
+    private var vsyncPosted = false
+    private val vsyncCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        vsyncPosted = false
+        pendingDtSec = if (lastFrameNanos > 0L) {
+            ((frameTimeNanos - lastFrameNanos).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
+        } else {
+            0.0083f
+        }
+        lastFrameNanos = frameTimeNanos
+        invalidate()
+    }
 
     private var safeLeft = 16f * dp
     private var safeTop = 24f * dp
@@ -524,21 +537,40 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
+    private fun scheduleVsync() {
+        if (vsyncPosted || !isAttachedToWindow) return
+        vsyncPosted = true
+        setHighRefreshHint(true)
+        Choreographer.getInstance().postFrameCallback(vsyncCallback)
+    }
+
+    private fun cancelVsync() {
+        if (vsyncPosted) {
+            Choreographer.getInstance().removeFrameCallback(vsyncCallback)
+            vsyncPosted = false
+        }
+        lastFrameNanos = 0L
+        setHighRefreshHint(false)
+    }
+
     fun updateSubtitle(commandId: String?, text: String, streaming: Boolean, accentColor: Int? = null) {
         if (model.update(commandId, text, streaming, accentColor)) {
-            postInvalidateOnAnimation()
+            if (isAttachedToWindow) scheduleVsync() else invalidate()
         }
     }
 
     fun reportActiveRegion(yFrac: Float) {
         if (model.reportActiveRegion(yFrac) && model.snapshot() != null) {
-            postInvalidateOnAnimation()
+            if (isAttachedToWindow) scheduleVsync() else invalidate()
         }
     }
 
     fun cancelSubtitle(commandId: String? = null) {
         if (model.cancel(commandId)) {
-            if (model.snapshot() == null) springsPrimed = false
+            if (model.snapshot() == null) {
+                springsPrimed = false
+                cancelVsync()
+            }
             invalidate()
         }
     }
@@ -547,6 +579,7 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         removeCallbacks(wake)
         wakeAtMs = Long.MAX_VALUE
         springsPrimed = false
+        cancelVsync()
         cachedLayoutKey = null
         cachedLines = emptyList()
         if (model.clearAll()) invalidate()
@@ -567,6 +600,7 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         removeCallbacks(wake)
         wakeAtMs = Long.MAX_VALUE
+        cancelVsync()
         super.onDetachedFromWindow()
     }
 
@@ -604,6 +638,7 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         val snap = model.snapshot()
         if (snap == null) {
             springsPrimed = false
+            cancelVsync()
             scheduleWake(Long.MAX_VALUE, now)
             return
         }
@@ -632,8 +667,8 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         val targetBottomY = SkydiveSubtitleModel.computeTargetBottomY(safeTop, safeBottom, targetH, dp, dodging)
 
         var animating = false
-        val dtSec = if (lastFrameMs > 0L) ((now - lastFrameMs).coerceIn(1L, 50L)) / 1000f else 0.016f
-        lastFrameMs = now
+        val dtSec = pendingDtSec
+        pendingDtSec = 0.0083f
 
         if (!springsPrimed || !animate) {
             widthSpring.snapTo(targetW)
@@ -666,7 +701,7 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
         val exitEased = exitT * exitT
         val containerAlpha = (enterEased * (1f - exitEased)).coerceIn(0f, 1f)
         if (containerAlpha <= 0.004f) {
-            if (animate) postInvalidateOnAnimation()
+            if (animate) scheduleVsync() else cancelVsync()
             return
         }
         val containerScale = 0.94f + 0.06f * enterEased
@@ -812,8 +847,9 @@ internal class SkydiveSubtitleView(context: Context) : View(context) {
 
         if (animating) {
             scheduleWake(Long.MAX_VALUE, now)
-            postInvalidateOnAnimation()
+            scheduleVsync()
         } else {
+            cancelVsync()
             var nextWake = Long.MAX_VALUE
             for (seg in snap.segments) {
                 val segWake = if (animate) seg.expiresAtMs else seg.expiresAtMs + SkydiveSubtitleModel.EXIT_MS

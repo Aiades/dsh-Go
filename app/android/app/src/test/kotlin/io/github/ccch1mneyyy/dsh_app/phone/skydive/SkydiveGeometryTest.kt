@@ -121,7 +121,7 @@ class SkydiveGeometryTest {
         val tracker = GeometryTracker(GeometrySnapshot.passthrough(480, 1056))
         val planner = SkydiveActionPlanner(tracker)
 
-        // Scroll inverts sign: dy > 0 means content scrolls down -> finger swipes up (y decreases).
+        // Scroll inverts sign, uses easeOut + 75ms settleHoldMs to zero VelocityTracker fling, and adaptive duration.
         val scroll = planner.plan(
             SkydiveCommand.Scroll(
                 dx = SkydiveCoord.Scalar(40.0),
@@ -130,23 +130,44 @@ class SkydiveGeometryTest {
                 y = SkydiveCoord.Absolute(500.0),
             ),
         )
-        assertEquals(
-            listOf(ResolvedAction.Swipe(240, 500, 200, 300, durationMs = 150L, easeOut = false)),
-            scroll,
-        )
+        val swipeScroll = scroll.single() as ResolvedAction.Swipe
+        assertEquals(240, swipeScroll.x0)
+        assertEquals(500, swipeScroll.y0)
+        assertEquals(200, swipeScroll.x1)
+        assertEquals(300, swipeScroll.y1)
+        assertTrue("adaptive scroll duration in 240..480 (${swipeScroll.durationMs})", swipeScroll.durationMs in 240L..480L)
+        assertTrue(swipeScroll.easeOut)
+        assertEquals(75L, swipeScroll.settleHoldMs)
 
-        // Fling does NOT invert sign: default dy = -(1056 * 0.35) = -369.6 -> finger moves up.
+        // Edge-avoiding scroll: cursor near top edge (y=60) + huge dy=900 shifts start into [0.18H, 0.82H] and clamps distance <= 0.62H.
+        val edgeScroll = planner.plan(
+            SkydiveCommand.Scroll(
+                dx = SkydiveCoord.Scalar(0.0),
+                dy = SkydiveCoord.Scalar(900.0),
+                x = SkydiveCoord.Absolute(240.0),
+                y = SkydiveCoord.Absolute(60.0),
+            ),
+        ).single() as ResolvedAction.Swipe
+        val safeTop = Math.round(1056 * 0.18).toInt()
+        val safeBottom = Math.round(1056 * 0.82).toInt()
+        assertTrue("start shifts into safe band (${edgeScroll.y0})", edgeScroll.y0 in safeTop..safeBottom)
+        assertTrue("end stays inside safe band (${edgeScroll.y1})", edgeScroll.y1 in safeTop..safeBottom)
+        assertTrue("scroll distance clamped to <= 0.62H (${edgeScroll.y0 - edgeScroll.y1})", (edgeScroll.y0 - edgeScroll.y1) <= Math.round(1056 * 0.62) + 2)
+        assertTrue(edgeScroll.easeOut)
+        assertEquals(75L, edgeScroll.settleHoldMs)
+
+        // Fling does NOT invert sign: default dy = -(1056 * 0.30) = -316.8 -> finger moves up, duration clamped to 180..360, settleHoldMs = 0.
         val fling = planner.plan(
             SkydiveCommand.Fling(
                 x = SkydiveCoord.Absolute(240.0),
                 y = SkydiveCoord.Absolute(600.0),
                 dx = null,
                 dy = null,
-                durationMs = 50L, // clamped up to 120
+                durationMs = 50L, // clamped up to 180
             ),
         )
         assertEquals(
-            listOf(ResolvedAction.Swipe(240, 600, 240, 230, durationMs = 120L, easeOut = true)),
+            listOf(ResolvedAction.Swipe(240, 600, 240, 283, durationMs = 180L, easeOut = true, settleHoldMs = 0L)),
             fling,
         )
 

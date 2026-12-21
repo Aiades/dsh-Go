@@ -313,8 +313,33 @@ class SkydiveA11yExecutor(private val appContext: Context) {
                         lineTo(x1.toFloat(), y1.toFloat())
                     }
                 }
-                val ok = dispatchStroke(service, GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(path, 0L, dur)).build(), dur)
+                val ok = if (action.settleHoldMs > 0L && Build.VERSION.SDK_INT >= 26) {
+                    val holdMs = action.settleHoldMs.coerceIn(20L, 400L)
+                    val moveStroke = GestureDescription.StrokeDescription(path, 0L, dur, true)
+                    val moved = dispatchStroke(
+                        service,
+                        GestureDescription.Builder().addStroke(moveStroke).build(),
+                        dur,
+                    )
+                    if (!moved) {
+                        false
+                    } else {
+                        val holdPath = Path().apply { moveTo(x1.toFloat(), y1.toFloat()) }
+                        val holdStroke = moveStroke.continueStroke(holdPath, 0L, holdMs, false)
+                        dispatchStroke(
+                            service,
+                            GestureDescription.Builder().addStroke(holdStroke).build(),
+                            holdMs,
+                        )
+                    }
+                } else {
+                    dispatchStroke(
+                        service,
+                        GestureDescription.Builder()
+                            .addStroke(GestureDescription.StrokeDescription(path, 0L, dur)).build(),
+                        dur,
+                    )
+                }
                 if (ok) ExecResult(true) else ExecResult(false, "gesture_cancelled")
             }
             is ResolvedAction.Pinch -> {

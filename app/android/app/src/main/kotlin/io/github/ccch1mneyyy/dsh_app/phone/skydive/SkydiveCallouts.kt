@@ -118,10 +118,11 @@ internal data class SkydiveLabelArea(
         candidates += clamped(x + diag, y + diag) // 6: Bottom-Right
         candidates += clamped(x - diag - w, y + diag) // 7: Bottom-Left
 
-        // Vertical staggered cascade around existing callouts so clustered labels fan out cleanly.
+        // Staggered vertical & horizontal cascades around existing callouts so 12+ clustered labels fan out cleanly.
         if (occupied.isNotEmpty()) {
             val stepY = h + clearance
-            for (tier in 1..3) {
+            val stepX = w + clearance
+            for (tier in 1..4) {
                 candidates += clamped(x - w * 0.5f, y - gap - h - stepY * tier)
                 candidates += clamped(x - w * 0.5f, y + gap + stepY * tier)
             }
@@ -130,7 +131,17 @@ internal data class SkydiveLabelArea(
                 candidates += clamped(x - w * 0.5f, occ.bottom + clearance)
                 candidates += clamped(occ.left, occ.top - h - clearance)
                 candidates += clamped(occ.left, occ.bottom + clearance)
+                candidates += clamped(occ.right + clearance, occ.top)
+                candidates += clamped(occ.left - w - clearance, occ.top)
+                candidates += clamped(occ.right + clearance, occ.bottom + clearance)
+                candidates += clamped(occ.left - w - clearance, occ.bottom + clearance)
+                candidates += clamped(occ.right + clearance, occ.top - h - clearance)
+                candidates += clamped(occ.left - w - clearance, occ.top - h - clearance)
             }
+            candidates += clamped(x - w * 0.5f + stepX, y - gap - h)
+            candidates += clamped(x - w * 0.5f - stepX, y - gap - h)
+            candidates += clamped(x - w * 0.5f + stepX, y + gap)
+            candidates += clamped(x - w * 0.5f - stepX, y + gap)
         }
 
         var best = candidates[0]
@@ -163,9 +174,8 @@ internal data class SkydiveLabelArea(
 }
 
 /**
- * Renders up to [MAX_VISIBLE_CALLOUTS] concurrent positioned on-screen anchor callouts & platter
- * cards with:
- * - 8-direction collision-avoiding placement (zero swallowing of overlapping callouts);
+ * Renders all active positioned on-screen anchor callouts & platter cards with:
+ * - 8-direction collision-avoiding placement (zero swallowing or hard cap on active callouts);
  * - Smooth quadratic Bezier leader lines (`quadTo`) anchored to the bubble's nearest perimeter edge;
  * - Per-callout incremental word-by-word soft-focus reveal + spring size/position morphing so
  *   anchored streaming previews grow in-place and finalize without flashing;
@@ -239,12 +249,11 @@ internal class SkydiveCallouts(private val context: Context) {
     }
 
     private val states = LinkedHashMap<Any, CalloutState>()
-    private val occupied = ArrayList<PlacementBox>(MAX_VISIBLE_CALLOUTS)
+    private val occupied = ArrayList<PlacementBox>()
     private var area = SkydiveLabelArea(0f, 0f, 0f, 0f)
     private var dp = 1f
     private var frameSeq = 0L
     private var lastFrameMs = 0L
-    private var renderedInFrame = 0
 
     private var opacity = 1f
     private var scale = 1f
@@ -279,17 +288,14 @@ internal class SkydiveCallouts(private val context: Context) {
 
     fun beginFrame(now: Long = 0L) {
         frameSeq++
-        renderedInFrame = 0
         occupied.clear()
         if (now > 0L) lastFrameMs = if (lastFrameMs == 0L) now else lastFrameMs
     }
 
     fun endFrame() {
-        if (states.size > MAX_VISIBLE_CALLOUTS * 3) {
-            val iter = states.entries.iterator()
-            while (iter.hasNext()) {
-                if (frameSeq - iter.next().value.lastSeenFrame > 4L) iter.remove()
-            }
+        val iter = states.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value.lastSeenFrame < frameSeq) iter.remove()
         }
     }
 
@@ -338,7 +344,6 @@ internal class SkydiveCallouts(private val context: Context) {
         now: Long,
         animate: Boolean,
     ): Boolean {
-        if (renderedInFrame >= MAX_VISIBLE_CALLOUTS) return false
         if (area.width <= 40f * dp || area.height <= 24f * dp) return false
 
         var changing = transition(item.start, item.end, item.streaming, now, animate)
@@ -415,7 +420,6 @@ internal class SkydiveCallouts(private val context: Context) {
             clearance = 8f * dp,
         )
         occupied.add(placement)
-        renderedInFrame++
 
         val dtSec = if (lastFrameMs > 0L) ((now - lastFrameMs).coerceIn(1L, 50L)) / 1000f else 0.016f
         if (!state.primed || !animate) {
@@ -472,15 +476,20 @@ internal class SkydiveCallouts(private val context: Context) {
             leaderSeg.rewind()
             leaderMeasure.getSegment(0f, leaderMeasure.length * leaderEased, leaderSeg, true)
 
-            // Soft luminous leader glow + crisp core curve.
-            edge.color = item.accentColor
-            edge.alpha = (62 * opacity).toInt().coerceIn(0, 255)
+            // Delicate dual-tone gradient leader: vivid at anchor, softly fading into the glass bubble edge.
+            val anchorGlowColor = ColorUtils.setAlphaComponent(item.accentColor, (78 * opacity).toInt().coerceIn(0, 255))
+            val edgeGlowColor = ColorUtils.setAlphaComponent(item.accentColor, (18 * opacity).toInt().coerceIn(0, 255))
+            edge.shader = LinearGradient(x, y, endX, endY, anchorGlowColor, edgeGlowColor, Shader.TileMode.CLAMP)
+            edge.alpha = 255
             edge.strokeWidth = 4.2f * dp
             canvas.drawPath(leaderSeg, edge)
 
-            edge.alpha = (195 * opacity).toInt().coerceIn(0, 255)
+            val anchorCoreColor = ColorUtils.setAlphaComponent(item.accentColor, (230 * opacity).toInt().coerceIn(0, 255))
+            val edgeCoreColor = ColorUtils.setAlphaComponent(item.accentColor, (86 * opacity).toInt().coerceIn(0, 255))
+            edge.shader = LinearGradient(x, y, endX, endY, anchorCoreColor, edgeCoreColor, Shader.TileMode.CLAMP)
             edge.strokeWidth = 1.6f * dp
             canvas.drawPath(leaderSeg, edge)
+            edge.shader = null
 
             // Double-layer breathing anchor glow.
             val pulseWave = if (animate && elapsedMs < ANCHOR_PULSE_WINDOW_MS) {
@@ -718,7 +727,6 @@ internal class SkydiveCallouts(private val context: Context) {
     }
 
     internal companion object {
-        const val MAX_VISIBLE_CALLOUTS = 6
         const val LEADER_GROW_MS = 180L
         const val SPRING_SETTLE_MS = 460L
         const val ANCHOR_PULSE_PERIOD_MS = 1_200L

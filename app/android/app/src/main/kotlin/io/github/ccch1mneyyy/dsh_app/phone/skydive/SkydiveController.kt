@@ -2036,6 +2036,9 @@ class SkydiveController(
                 bundle.putInt(Proto.Y2, action.y1)
                 bundle.putLong(Proto.DURATION_MS, action.durationMs)
                 bundle.putBoolean(Proto.SKYDIVE_EASE_OUT, action.easeOut)
+                if (action.settleHoldMs > 0L) {
+                    bundle.putLong(Proto.SKYDIVE_SETTLE_HOLD_MS, action.settleHoldMs)
+                }
             }
             is ResolvedAction.Pinch -> {
                 bundle.putString(Proto.SKYDIVE_ACTION, "pinch")

@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -250,27 +251,32 @@ class SkydiveHudOverlay(
     private var pendingConfirmId: String? = null
     private var pendingConfirmPrompt: String? = null
 
-    // 120Hz spring fling settle state for drag-to-snap.
+    // 120Hz nanosecond-VSync spring fling settle state for drag-to-snap.
     private val dragSpringX = SpringValue(spec = SpringSpec.SNAPPY, positionEpsilon = 0.75f, velocityEpsilon = 8f)
     private var dragBounds: HudBounds? = null
-    private var dragLastMs = 0L
+    private var dragLastNanos = 0L
     private var dragStepping = false
-    private val stepDragSpring: Runnable = object : Runnable {
-        override fun run() {
+    private val stepDragSpring: Choreographer.FrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
             dragStepping = false
             val view = rootView ?: return
             val params = layoutParams ?: return
             val bounds = dragBounds ?: return
-            val now = System.nanoTime() / 1_000_000L
-            val dt = ((now - dragLastMs).coerceIn(1L, 50L)) / 1000f
-            dragLastMs = now
+            val dt = if (dragLastNanos > 0L) {
+                ((frameTimeNanos - dragLastNanos).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
+            } else {
+                0.0083f
+            }
+            dragLastNanos = frameTimeNanos
             val moving = dragSpringX.step(dt)
             moveOnMain(bounds, params.width, dragSpringX.value.roundToInt(), params.y)
             if (moving && view.isAttachedToWindow) {
                 dragStepping = true
-                view.postOnAnimation(this)
+                Choreographer.getInstance().postFrameCallback(this)
             } else {
+                dragLastNanos = 0L
                 dragBounds = null
+                view.setHighRefreshHint(false)
             }
         }
     }
@@ -396,11 +402,12 @@ class SkydiveHudOverlay(
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = bounds.top + ctx.dp(8)
+                y = bounds.top + ctx.dp(4)
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
+                preferHighestRefreshRate(ctx)
             }
 
             val added = runCatching {
@@ -474,7 +481,7 @@ class SkydiveHudOverlay(
 
         val bar = HudHeader(ctx)
         val focusGroup = row(ctx).apply {
-            minimumHeight = ctx.dp(36)
+            minimumHeight = ctx.dp(34)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setPaddingRelative(ctx.dp(8), 0, ctx.dp(4), 0)
             setOnClickListener {
@@ -515,7 +522,7 @@ class SkydiveHudOverlay(
         bar.addView(focusGroup)
 
         val actions = row(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, ctx.dp(36))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, ctx.dp(34))
         }
         micBtn = HudKey(ctx, HudKey.Kind.MIC, c, callbacks::onToggleMicMute).also(actions::addView)
         replyBtn = HudKey(ctx, HudKey.Kind.REPLY, c) { setReplyExpandedOnMain(!replyExpanded) }
@@ -862,9 +869,13 @@ class SkydiveHudOverlay(
     }
 
     private fun cancelDragSpring() {
-        rootView?.removeCallbacks(stepDragSpring)
-        dragStepping = false
+        if (dragStepping) {
+            Choreographer.getInstance().removeFrameCallback(stepDragSpring)
+            dragStepping = false
+        }
+        dragLastNanos = 0L
         dragBounds = null
+        rootView?.setHighRefreshHint(false)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -947,9 +958,10 @@ class SkydiveHudOverlay(
         dragBounds = bounds
         dragSpringX.snapTo(params.x.toFloat())
         dragSpringX.setTarget(target.toFloat(), initialVelocity = velocityPxPerSec.coerceIn(-2_800f, 2_800f))
-        dragLastMs = System.nanoTime() / 1_000_000L
+        dragLastNanos = 0L
         dragStepping = true
-        view.postOnAnimation(stepDragSpring)
+        view.setHighRefreshHint(true)
+        Choreographer.getInstance().postFrameCallback(stepDragSpring)
     }
 
     private class HudContainerLayout(
@@ -995,8 +1007,8 @@ class SkydiveHudOverlay(
 
     private fun circleButton(
         ctx: Context, icon: Glyph, bg: Int, fg: Int, label: Int, onClick: () -> Unit,
-    ) = RoundKey(ctx, discDp = 28, glyphDp = 20).apply {
-        layoutParams = LinearLayout.LayoutParams(ctx.dp(36), ctx.dp(36))
+    ) = RoundKey(ctx, discDp = 26, glyphDp = 19).apply {
+        layoutParams = LinearLayout.LayoutParams(ctx.dp(34), ctx.dp(34))
         disc = bg
         ink = fg
         setGlyph(icon, animated = false)

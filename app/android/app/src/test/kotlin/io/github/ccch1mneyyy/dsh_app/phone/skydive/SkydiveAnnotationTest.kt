@@ -311,10 +311,11 @@ class SkydiveAnnotationTest {
         assertTrue("extends reading lifetime on refresh", updated.end > first.end)
     }
 
-    @Test fun eightDirectionCalloutPlacerAvoidsCollisionsForSixClusteredCalloutsWithoutSwallowing() {
+    @Test fun eightDirectionCalloutPlacerAvoidsCollisionsForTwelvePlusCalloutsWithoutCap() {
         val area = SkydiveLabelArea(24f, 80f, 1056f, 2200f)
         val placed = ArrayList<PlacementBox>()
-        for (i in 0 until SkydiveCallouts.MAX_VISIBLE_CALLOUTS) {
+        val total = 14
+        for (i in 0 until total) {
             val box = area.placeAvoiding(
                 x = 540f,
                 y = 1000f,
@@ -329,13 +330,13 @@ class SkydiveAnnotationTest {
             assertTrue("top in bounds", box.top >= area.top - 0.1f)
             assertTrue("right in bounds", box.right <= area.right + 0.1f)
             assertTrue("bottom in bounds", box.bottom <= area.bottom + 0.1f)
-            // Zero pairwise overlaps across all 6 simultaneously visible clustered callouts.
+            // Zero pairwise overlaps across all 14 simultaneously visible clustered callouts (no cap!).
             for (prev in placed) {
                 assertEquals("callout $i must not overlap existing callout", 0f, box.overlapArea(prev, clearance = 0f), 0.01f)
             }
             placed += box
         }
-        assertEquals(6, placed.size)
+        assertEquals(total, placed.size)
     }
 
     @Test fun anchoredStreamingCalloutGrowsInPlaceAndFinalizesWithoutFlash() {

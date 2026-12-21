@@ -111,6 +111,7 @@ sealed class ResolvedAction {
         val y1: Int,
         val durationMs: Long,
         val easeOut: Boolean = false,
+        val settleHoldMs: Long = 0L,
     ) : ResolvedAction()
 
     data class Pinch(
@@ -265,26 +266,63 @@ class SkydiveActionPlanner(private val geometry: GeometryTracker) {
     }
 
     private fun planScroll(snap: GeometrySnapshot, cmd: SkydiveCommand.Scroll): List<ResolvedAction> {
-        val (x0, y0) = updateCursor(snap, cmd.x, cmd.y)
+        val (rawX0, rawY0) = updateCursor(snap, cmd.x, cmd.y)
         val rawDx = coordDelta(cmd.dx, 0.0)
         val rawDy = coordDelta(cmd.dy, 0.0)
         val (sdx, sdy) = snap.mapDelta(rawDx, rawDy)
         if (sdx == 0.0 && sdy == 0.0) return listOf(ResolvedAction.NoOp)
-        // Content-scroll semantics: positive dy scrolls content down, so the finger swipes up (y decreases).
+
+        // Zero-fling precision scroll: clamp single-step displacement and shift start point into the
+        // safe content band so strokes never clip edges or trigger status-bar/back gestures.
         val maxX = (snap.videoW - 1).coerceAtLeast(0)
         val maxY = (snap.videoH - 1).coerceAtLeast(0)
-        val x1 = Math.round(x0 - sdx).toInt().coerceIn(0, maxX)
-        val y1 = Math.round(y0 - sdy).toInt().coerceIn(0, maxY)
+        val maxScrollDx = snap.videoW * MAX_SCROLL_DX_RATIO
+        val maxScrollDy = snap.videoH * MAX_SCROLL_DY_RATIO
+        val clampedDx = sdx.coerceIn(-maxScrollDx, maxScrollDx)
+        val clampedDy = sdy.coerceIn(-maxScrollDy, maxScrollDy)
+
+        val safeLeft = Math.round(snap.videoW * SCROLL_SAFE_X_MIN).toInt().coerceIn(0, maxX)
+        val safeRight = Math.round(snap.videoW * SCROLL_SAFE_X_MAX).toInt().coerceIn(safeLeft, maxX)
+        val safeTop = Math.round(snap.videoH * SCROLL_SAFE_Y_MIN).toInt().coerceIn(0, maxY)
+        val safeBottom = Math.round(snap.videoH * SCROLL_SAFE_Y_MAX).toInt().coerceIn(safeTop, maxY)
+
+        // Content-scroll semantics: positive dy scrolls content down -> finger swipes up (y decreases).
+        val (x0, x1) = placeScrollAxis(rawX0, -clampedDx, safeLeft, safeRight, maxX)
+        val (y0, y1) = placeScrollAxis(rawY0, -clampedDy, safeTop, safeBottom, maxY)
+        val distPx = kotlin.math.hypot((x1 - x0).toDouble(), (y1 - y0).toDouble())
+        if (distPx < 1.0) return listOf(ResolvedAction.NoOp)
+
+        val dur = (MIN_SCROLL_DURATION_MS.toDouble() + distPx / 3.4)
+            .toLong()
+            .coerceIn(MIN_SCROLL_DURATION_MS, MAX_SCROLL_DURATION_MS)
         return listOf(
             ResolvedAction.Swipe(
                 x0 = x0,
                 y0 = y0,
                 x1 = x1,
                 y1 = y1,
-                durationMs = SCROLL_DURATION_MS,
-                easeOut = false,
+                durationMs = dur,
+                easeOut = true,
+                settleHoldMs = SCROLL_SETTLE_HOLD_MS,
             ),
         )
+    }
+
+    private fun placeScrollAxis(rawStart: Int, fingerDelta: Double, safeMin: Int, safeMax: Int, limitMax: Int): Pair<Int, Int> {
+        if (abs(fingerDelta) < 0.5) {
+            val s = rawStart.coerceIn(0, limitMax)
+            return s to s
+        }
+        var start = rawStart.coerceIn(safeMin, safeMax).toDouble()
+        var end = start + fingerDelta
+        if (end < safeMin) {
+            start = (safeMin - fingerDelta).coerceIn(safeMin.toDouble(), safeMax.toDouble())
+            end = (start + fingerDelta).coerceIn(safeMin.toDouble(), safeMax.toDouble())
+        } else if (end > safeMax) {
+            start = (safeMax - fingerDelta).coerceIn(safeMin.toDouble(), safeMax.toDouble())
+            end = (start + fingerDelta).coerceIn(safeMin.toDouble(), safeMax.toDouble())
+        }
+        return Math.round(start).toInt().coerceIn(0, limitMax) to Math.round(end).toInt().coerceIn(0, limitMax)
     }
 
     private fun planFling(snap: GeometrySnapshot, cmd: SkydiveCommand.Fling): List<ResolvedAction> {
@@ -306,6 +344,7 @@ class SkydiveActionPlanner(private val geometry: GeometryTracker) {
                 y1 = y1,
                 durationMs = dur,
                 easeOut = true,
+                settleHoldMs = 0L,
             ),
         )
     }
@@ -433,11 +472,19 @@ class SkydiveActionPlanner(private val geometry: GeometryTracker) {
     }
 
     private companion object {
-        private const val SCROLL_DURATION_MS = 150L
-        private const val DEFAULT_FLING_DY_RATIO = 0.35
-        private const val DEFAULT_FLING_DURATION_MS = 180L
-        private const val MIN_FLING_DURATION_MS = 120L
-        private const val MAX_FLING_DURATION_MS = 250L
+        private const val MIN_SCROLL_DURATION_MS = 240L
+        private const val MAX_SCROLL_DURATION_MS = 480L
+        private const val SCROLL_SETTLE_HOLD_MS = 75L
+        private const val MAX_SCROLL_DX_RATIO = 0.70
+        private const val MAX_SCROLL_DY_RATIO = 0.62
+        private const val SCROLL_SAFE_X_MIN = 0.12
+        private const val SCROLL_SAFE_X_MAX = 0.88
+        private const val SCROLL_SAFE_Y_MIN = 0.18
+        private const val SCROLL_SAFE_Y_MAX = 0.82
+        private const val DEFAULT_FLING_DY_RATIO = 0.30
+        private const val DEFAULT_FLING_DURATION_MS = 260L
+        private const val MIN_FLING_DURATION_MS = 180L
+        private const val MAX_FLING_DURATION_MS = 360L
         private const val DEFAULT_PINCH_SPAN_RATIO = 0.25
         private const val DEFAULT_PINCH_SCALE = 1.6
         private const val MIN_PINCH_SCALE = 0.2

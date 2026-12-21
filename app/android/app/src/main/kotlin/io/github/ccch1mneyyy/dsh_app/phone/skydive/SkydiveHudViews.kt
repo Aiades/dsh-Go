@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -47,20 +48,20 @@ internal open class HudIsland(context: Context, private val palette: OverlayPale
     private val heightSpring = SpringValue(spec = SpringSpec.SNAPPY, positionEpsilon = 0.5f, velocityEpsilon = 3f)
     private val radiusSpring = SpringValue(spec = SpringSpec.SNAPPY, positionEpsilon = 0.25f, velocityEpsilon = 2f)
     private var primed = false
-    private var lastStepMs = 0L
+    private var lastStepNanos = 0L
     private var stepping = false
     private var onMorphSettled: (() -> Unit)? = null
     val beam = IslandBeam(this)
 
-    private val stepFrame = Runnable {
+    private val stepFrame = Choreographer.FrameCallback { frameTimeNanos ->
         stepping = false
-        stepMorph()
+        stepMorph(frameTimeNanos)
     }
 
     init {
         orientation = VERTICAL
         val padH = context.dp(4)
-        val padV = context.dp(2)
+        val padV = (1.5f * context.resources.displayMetrics.density).roundToInt()
         setPadding(padH, padV, padH, padV)
         setWillNotDraw(false)
         clipToOutline = true
@@ -124,25 +125,31 @@ internal open class HudIsland(context: Context, private val palette: OverlayPale
     }
 
     private fun startStepping() {
-        lastStepMs = System.nanoTime() / 1_000_000L
-        if (!stepping) {
+        lastStepNanos = 0L
+        if (!stepping && isAttachedToWindow) {
             stepping = true
-            postOnAnimation(stepFrame)
+            setHighRefreshHint(true)
+            Choreographer.getInstance().postFrameCallback(stepFrame)
         }
     }
 
-    private fun stepMorph() {
-        val now = System.nanoTime() / 1_000_000L
-        val dt = ((now - lastStepMs).coerceIn(1L, 50L)) / 1000f
-        lastStepMs = now
+    private fun stepMorph(frameTimeNanos: Long) {
+        val dt = if (lastStepNanos > 0L) {
+            ((frameTimeNanos - lastStepNanos).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
+        } else {
+            0.0083f
+        }
+        lastStepNanos = frameTimeNanos
         val movingW = widthSpring.step(dt)
         val movingH = heightSpring.step(dt)
         val movingR = radiusSpring.step(dt)
         syncSurface()
-        if (movingW || movingH || movingR) {
+        if ((movingW || movingH || movingR) && isAttachedToWindow) {
             stepping = true
-            postOnAnimation(stepFrame)
+            Choreographer.getInstance().postFrameCallback(stepFrame)
         } else {
+            lastStepNanos = 0L
+            setHighRefreshHint(false)
             val cb = onMorphSettled
             onMorphSettled = null
             cb?.invoke()
@@ -164,8 +171,12 @@ internal open class HudIsland(context: Context, private val palette: OverlayPale
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(stepFrame)
-        stepping = false
+        if (stepping) {
+            Choreographer.getInstance().removeFrameCallback(stepFrame)
+            stepping = false
+        }
+        lastStepNanos = 0L
+        setHighRefreshHint(false)
         onMorphSettled = null
         beam.visible(false)
         super.onDetachedFromWindow()
@@ -326,16 +337,18 @@ internal class HudHeader(context: Context) : LinearLayout(context) {
 }
 
 internal fun TextView.swapHeadline(text: String, color: Int) {
-    val changed = this.text != text || currentTextColor != color
-    if (currentTextColor != color) setTextColor(color)
-    if (this.text != text) this.text = text
-    if (changed && isShown && OverlayMotion.on()) {
+    val textChanged = this.text != text
+    val colorChanged = currentTextColor != color
+    if (!textChanged && !colorChanged) return
+    if (colorChanged) setTextColor(color)
+    if (textChanged) this.text = text
+    if (isShown && OverlayMotion.on()) {
         animate().cancel()
-        alpha = 0.65f
-        translationY = context.dp(2).toFloat()
+        alpha = if (textChanged) 0.25f else 0.72f
+        translationY = if (textChanged) context.dp(3).toFloat() else 0f
         animate().alpha(1f).translationY(0f)
-            .setDuration(OverlayMotion.QUICK_MS).setInterpolator(OverlayMotion.emphasized).start()
-    } else if (!OverlayMotion.on()) {
+            .setDuration(150L).setInterpolator(OverlayMotion.emphasized).start()
+    } else {
         alpha = 1f
         translationY = 0f
     }
@@ -417,7 +430,7 @@ internal class HudKey(
         }
 
     init {
-        layoutParams = LinearLayout.LayoutParams(context.dp(36), context.dp(36))
+        layoutParams = LinearLayout.LayoutParams(context.dp(34), context.dp(34))
         isFocusable = true
         setOnClickListener { onClick() }
         val mask = GradientDrawable().apply {
@@ -473,8 +486,8 @@ internal class HudKey(
         canvas.scale(scale, scale)
         paint.color = disc
         paint.style = Paint.Style.FILL
-        canvas.drawCircle(0f, 0f, 14f, paint)
-        canvas.scale(0.76f, 0.76f)
+        canvas.drawCircle(0f, 0f, 13f, paint)
+        canvas.scale(0.72f, 0.72f)
         canvas.translate(-12f, -12f)
         paint.color = if (muted) palette.danger else if (isSelected) palette.accent else palette.ink
         paint.style = Paint.Style.STROKE
