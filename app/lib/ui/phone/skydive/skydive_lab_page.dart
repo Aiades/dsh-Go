@@ -350,14 +350,15 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
               ),
               MergeSemantics(
                 child: ListPageRow(
-                  title: context.l10n.skydiveContext,
-                  subtitle: context.l10n.skydiveContextHint,
-                  subtitleMaxLines: 2,
-                  onTap: () => unawaited(_ctrl.setUiContext(!state.uiContext)),
+                  title: l10n.skydiveContext,
+                  titleMaxLines: 2,
+                  subtitle: active ? l10n.skydiveLocked : l10n.skydiveContextHint,
+                  subtitleMaxLines: 6,
+                  onTap: active ? null : () => unawaited(_ctrl.setUiContext(!state.uiContext)),
                   trailing: Switch(
                     key: const ValueKey('skydive-ui-context-switch'),
                     value: state.uiContext,
-                    onChanged: feelToggle((v) => unawaited(_ctrl.setUiContext(v))),
+                    onChanged: active ? null : feelToggle((v) => unawaited(_ctrl.setUiContext(v))),
                   ),
                 ),
               ),

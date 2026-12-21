@@ -28592,10 +28592,11 @@ class L10nEn extends L10n {
   String get skydiveSettingsHint => 'Applies to Settings only. Financial and security screens stay protected.';
 
   @override
-  String get skydiveContext => 'Share initial control positions';
+  String get skydiveContext => 'Smart UI assistance';
 
   @override
-  String get skydiveContextHint => 'Use Accessibility when available to locate controls on the first screen.';
+  String get skydiveContextHint =>
+      'Use Accessibility on the selected screen to locate controls and verify actions. Matching control hints are sent only with your text instructions.';
 
   @override
   String get skydiveInitialApp => 'First app on the virtual screen (optional)';

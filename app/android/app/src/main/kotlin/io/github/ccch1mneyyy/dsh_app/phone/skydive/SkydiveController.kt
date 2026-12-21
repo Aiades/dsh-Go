@@ -155,6 +155,8 @@ class SkydiveController(
         @Volatile var micMuted: Boolean = false
         @Volatile var speakerMuted: Boolean = if (params.voiceEnabled) !params.voicePlayback else true
         val initialPromptSent = AtomicBoolean(false)
+        @Volatile var uiAssist: SkydiveUiAssist? = null
+        @Volatile var displayId = Display.DEFAULT_DISPLAY
         val stopping = AtomicBoolean(false)
         val actionsExecuted = AtomicInteger(0)
         val completionLatch = CountDownLatch(1)
@@ -513,6 +515,28 @@ class SkydiveController(
                     initialMicMuted = session.micMuted,
                 )
             }
+            val canReadDisplay = mode != MODE_BACKGROUND_VIRTUAL ||
+                (params.uiContext && Build.VERSION.SDK_INT >= 30 && session.displayId > Display.DEFAULT_DISPLAY)
+            if (a11yExecutor.isConnected() && canReadDisplay) {
+                val assist = SkydiveUiAssist(
+                    displayId = session.displayId,
+                    geometry = session.geometry,
+                    active = {
+                        active === session && !session.stopping.get() && !session.safetyPaused &&
+                            session.currentStreamW == session.streamW && session.currentStreamH == session.streamH
+                    },
+                    passThroughWindow = annotationOverlay::isPassThroughWindow,
+                    topPackage = { session.topPackage },
+                    allowed = { safetyGuard.checkPackage(it, params.allowSettings) is SkydiveSafetyGuard.Verdict.Allow },
+                    onVisibleChange = { since ->
+                        val rtc = session.transport.currentActive()?.first
+                        if (rtc != null && !rtc.sentFrameSince(since)) requestKeyFrame(session)
+                    },
+                )
+                if (params.uiContext) assist.start()
+                session.uiAssist = assist
+                if (session.stopping.get()) assist.close()
+            }
             val (handshake, _) = connectWebRtcTransport(session)
             if (session.stopping.get()) throw SessionStartException("cancelled", "已停止")
             emitVoiceState(session)
@@ -622,7 +646,7 @@ class SkydiveController(
             }
         }
 
-        val payload = SkydiveEvents.buildInputTextAppend(trimmed)
+        val payload = SkydiveEvents.buildInputTextAppend(session.uiAssist?.withHint(trimmed) ?: trimmed)
         val sent = webrtc.sendDataChannelText(payload)
         if (!sent) {
             return mapOf("ok" to false, "errorCode" to "datachannel_unavailable", "errorMessage" to "DataChannel 尚未就绪")
@@ -837,6 +861,7 @@ class SkydiveController(
             throw SessionStartException(err, detail ?: "特权虚拟屏启动失败（$err）")
         }
         session.topPackage = reply.getString(Proto.SKYDIVE_TOP_PKG)
+        session.displayId = reply.getInt(Proto.DISPLAY_ID, -1).takeIf { it > 0 } ?: -1
         val socketName = reply.getString(Proto.SKYDIVE_SOCKET_NAME)
         val tcpPort = reply.getInt(Proto.SKYDIVE_TCP_PORT, -1)
         val token = reply.getString(Proto.SKYDIVE_TOKEN).orEmpty()
@@ -1578,22 +1603,8 @@ class SkydiveController(
             session.initialPromptSent.set(false)
             return
         }
-        var finalPrompt = if (session.params.once) SkydiveTaskReport.prompt(rawPrompt) else rawPrompt
-        if (session.params.uiContext && session.params.captureMode != MODE_BACKGROUND_VIRTUAL && a11yExecutor.isConnected()) {
-            val hint = runCatching {
-                a11yExecutor.extractUiContextHint(
-                    physW = session.physW,
-                    physH = session.physH,
-                    wireW = session.currentStreamW,
-                    wireH = session.currentStreamH,
-                    safetyGuard = session.safetyGuard,
-                    allowSettings = session.params.allowSettings,
-                )
-            }.getOrNull()
-            if (!hint.isNullOrBlank()) {
-                finalPrompt = "$finalPrompt\n\n$hint"
-            }
-        }
+        val prompt = if (session.params.once) SkydiveTaskReport.prompt(rawPrompt) else rawPrompt
+        val finalPrompt = session.uiAssist?.withHint(prompt, rawPrompt) ?: prompt
         if (!session.transport.isCurrent(originTransport, originGen)) {
             session.initialPromptSent.set(false)
             return
@@ -1695,7 +1706,7 @@ class SkydiveController(
                         needsEnvResample = true
                         continue
                     }
-                    val execResult = dispatchResolvedAction(session, act)
+                    val execResult = dispatchResolvedAction(session, act, ::isStillCurrent)
                     if (!isStillCurrent()) {
                         return@runSkydiveCommandBatch BatchActionOutcome(
                             errorCode = null,
@@ -1895,6 +1906,8 @@ class SkydiveController(
         is ResolvedAction.TapText,
         is ResolvedAction.TouchUp,
         is ResolvedAction.Swipe,
+        is ResolvedAction.Pinch,
+        is ResolvedAction.Text,
         is ResolvedAction.SystemGesture,
         is ResolvedAction.Key,
         is ResolvedAction.Sleep,
@@ -1952,15 +1965,20 @@ class SkydiveController(
         val topPackage: String? = null,
     )
 
-    private fun dispatchResolvedAction(session: ActiveSession, action: ResolvedAction): ActionExecOutcome {
-        val resolved = if (action is ResolvedAction.TapText) {
-            if (session.params.captureMode == MODE_BACKGROUND_VIRTUAL || !a11yExecutor.isConnected()) {
-                return ActionExecOutcome(false, "tap_text_unavailable")
+    private fun dispatchResolvedAction(
+        session: ActiveSession, action: ResolvedAction, isCurrent: () -> Boolean,
+    ): ActionExecOutcome {
+        val assist = session.uiAssist
+        val before = assist?.beforeAction(action)
+        val resolved = when (action) {
+            is ResolvedAction.TapText -> {
+                if (assist == null) return ActionExecOutcome(false, "tap_text_unavailable")
+                before?.findText(action.text) ?: return ActionExecOutcome(false, "text_not_found")
             }
-            val pt = a11yExecutor.findTextPoint(action.text, session.physW, session.physH)
-                ?: return ActionExecOutcome(false, "text_not_found")
-            ResolvedAction.Tap(pt.first, pt.second)
-        } else action
+            is ResolvedAction.Tap -> before?.refine(action) ?: action
+            else -> action
+        }
+        if (!isCurrent() || session.safetyPaused) return ActionExecOutcome(false, "cancelled")
         val showPointer = session.pointerEnabled && when (resolved) {
             is ResolvedAction.Tap, is ResolvedAction.LongPress, is ResolvedAction.Swipe, is ResolvedAction.Pinch,
             is ResolvedAction.TouchDown, is ResolvedAction.TouchMove, is ResolvedAction.TouchUp -> true
@@ -1968,6 +1986,9 @@ class SkydiveController(
         }
         if (showPointer) annotationOverlay.showPointer(resolved, session.physW, session.physH)
         val result = injectAction(session, resolved)
+        if (session.params.uiContext && shouldResampleEnvironmentAfter(resolved)) {
+            assist?.afterAction(before.takeIf { result.ok })
+        }
         if (showPointer && !result.ok) annotationOverlay.clearPointer()
         return result
     }
@@ -1975,8 +1996,8 @@ class SkydiveController(
     private fun injectAction(session: ActiveSession, action: ResolvedAction): ActionExecOutcome {
         if (session.params.captureMode == MODE_MAIN_A11Y) {
             val r = a11yExecutor.execute(action, session.physW, session.physH, session.safetyGuard, session.params.allowSettings)
-            val pkg = a11yExecutor.foregroundPackage(session.physW, session.physH)
-            return ActionExecOutcome(r.ok, r.errorCode, pkg)
+            // Re-sample before the next input, not while the previous tap's transition is starting.
+            return ActionExecOutcome(r.ok, r.errorCode)
         }
 
         // Privileged execution (`background_virtual` or `main_privileged`).
@@ -1996,7 +2017,7 @@ class SkydiveController(
                 })
             }.getOrNull() ?: return ActionExecOutcome(false, "ipc_error")
             val ok = reply.getBoolean(Proto.OK)
-            val top = reply.getString(Proto.SKYDIVE_TOP_PKG) ?: reply.getString(Proto.PKG)
+            val top = reply.getString(Proto.SKYDIVE_TOP_PKG)
             return ActionExecOutcome(ok, if (ok) null else (reply.getString(Proto.ERROR) ?: "launch_failed"), top)
         }
 
@@ -2236,6 +2257,7 @@ class SkydiveController(
         if (session.stopping.get()) return
         val firstPause = !session.safetyPaused || session.safetyRule != verdict.rule
         session.safetyPaused = true
+        session.uiAssist?.invalidate()
         session.transport.currentActive()?.first?.setVideoPaused(true)
         session.safetyRule = verdict.rule
         session.safetyReason = verdict.reason
@@ -2336,6 +2358,7 @@ class SkydiveController(
         errorMessage: String?,
     ) {
         if (!session.stopping.compareAndSet(false, true)) return
+        session.uiAssist?.close()
         session.phase = PHASE_STOPPING
         emitPhase(session, PHASE_STOPPING)
         cancelDisconnectGraceFuture(session)

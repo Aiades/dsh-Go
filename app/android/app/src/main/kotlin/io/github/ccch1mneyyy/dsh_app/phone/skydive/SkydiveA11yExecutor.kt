@@ -24,14 +24,8 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.pow
-import kotlin.math.roundToInt
 
-/**
- * AccessibilityService executor for Skydive `main_a11y` fallback, plus optional main-screen
- * text lookup (`tap_text`) and compact first-frame UI context hints for higher first-step accuracy.
- *
- * Uses [PhoneA11yService.instance] directly without modifying `Actuator.kt` or `MainScreenDriver.kt`.
- */
+/** Main-screen injection only. Display-scoped text targets are resolved before dispatch. */
 class SkydiveA11yExecutor(private val appContext: Context) {
 
     data class ExecResult(val ok: Boolean, val errorCode: String? = null, val detail: String? = null)
@@ -94,131 +88,6 @@ class SkydiveA11yExecutor(private val appContext: Context) {
         } finally {
             releaseNode(activeRoot)
         }
-    }
-
-    /**
-     * Finds the screen-space center `(x, y)` of the best visible node matching [query]
-     * (case-insensitive exact match preferred, then substring match).
-     */
-    fun findTextPoint(query: String, physW: Int, physH: Int): Pair<Int, Int>? {
-        val service = PhoneA11yService.instance ?: return null
-        val needle = query.trim().lowercase()
-        if (needle.isEmpty()) return null
-        val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return null
-        val rect = Rect()
-        var exact: Pair<Int, Int>? = null
-        var partial: Pair<Int, Int>? = null
-        var visited = 0
-
-        fun visit(node: AccessibilityNodeInfo) {
-            if (exact != null || visited >= MAX_SCAN_NODES) return
-            visited++
-            if (!node.isVisibleToUser) return
-            val label = bestLabel(node)
-            if (label.isNotEmpty() && !node.isPassword) {
-                val lower = label.lowercase()
-                node.getBoundsInScreen(rect)
-                val cx = rect.centerX().coerceIn(0, (physW - 1).coerceAtLeast(0))
-                val cy = rect.centerY().coerceIn(0, (physH - 1).coerceAtLeast(0))
-                if (!rect.isEmpty) {
-                    if (lower == needle) {
-                        exact = cx to cy
-                        return
-                    }
-                    if (partial == null && lower.contains(needle)) {
-                        partial = cx to cy
-                    }
-                }
-            }
-            val count = node.childCount
-            for (i in 0 until count) {
-                if (exact != null || visited >= MAX_SCAN_NODES) break
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                try {
-                    visit(child)
-                } finally {
-                    releaseNode(child)
-                }
-            }
-        }
-
-        return try {
-            visit(root)
-            exact ?: partial
-        } finally {
-            releaseNode(root)
-        }
-    }
-
-    /**
-     * Builds a concise first-frame clickable UI element coordinate hint mapped into the video
-     * stream's `(wireW x wireH)` coordinate space, skipping password/secret fields and blocked apps.
-     */
-    fun extractUiContextHint(
-        physW: Int,
-        physH: Int,
-        wireW: Int,
-        wireH: Int,
-        safetyGuard: SkydiveSafetyGuard,
-        allowSettings: Boolean,
-    ): String? {
-        if (physW <= 0 || physH <= 0 || wireW <= 0 || wireH <= 0) return null
-        val service = PhoneA11yService.instance ?: return null
-        val topPkg = foregroundPackage(physW, physH)
-        if (safetyGuard.checkPackage(topPkg, allowSettings) is SkydiveSafetyGuard.Verdict.Block) {
-            return null
-        }
-        val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return null
-        val rect = Rect()
-        val items = ArrayList<String>(MAX_CONTEXT_ITEMS)
-        val seen = HashSet<String>()
-        var visited = 0
-
-        fun visit(node: AccessibilityNodeInfo) {
-            if (items.size >= MAX_CONTEXT_ITEMS || visited >= MAX_SCAN_NODES) return
-            visited++
-            if (!node.isVisibleToUser || node.isPassword) return
-            val label = bestLabel(node)
-            val viewId = node.viewIdResourceName
-            if (label.isNotEmpty() && !SafetyRules.isSecret(label, viewId)) {
-                val interactive = node.isClickable || node.isEditable || node.isCheckable || node.childCount == 0
-                if (interactive) {
-                    node.getBoundsInScreen(rect)
-                    if (!rect.isEmpty && rect.width() >= 12 && rect.height() >= 12 &&
-                        rect.right > 0 && rect.bottom > 0 && rect.left < physW && rect.top < physH
-                    ) {
-                        val cx = rect.centerX().coerceIn(0, physW - 1)
-                        val cy = rect.centerY().coerceIn(0, physH - 1)
-                        val wx = (cx.toDouble() * wireW.toDouble() / physW.toDouble()).roundToInt().coerceIn(0, wireW - 1)
-                        val wy = (cy.toDouble() * wireH.toDouble() / physH.toDouble()).roundToInt().coerceIn(0, wireH - 1)
-                        val clean = label.replace('\n', ' ').replace('"', '\'').trim().take(24)
-                        val dedupKey = "$clean@$wx,$wy"
-                        if (clean.isNotEmpty() && seen.add(dedupKey)) {
-                            items += "\"$clean\"@($wx,$wy)"
-                        }
-                    }
-                }
-            }
-            val count = node.childCount
-            for (i in 0 until count) {
-                if (items.size >= MAX_CONTEXT_ITEMS || visited >= MAX_SCAN_NODES) break
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                try {
-                    visit(child)
-                } finally {
-                    releaseNode(child)
-                }
-            }
-        }
-
-        try {
-            visit(root)
-        } finally {
-            releaseNode(root)
-        }
-        if (items.isEmpty()) return null
-        val pkgNote = topPkg?.let { ", pkg=$it" }.orEmpty()
-        return "[UI context (${wireW}x${wireH}$pkgNote): ${items.joinToString(", ")}]"
     }
 
     fun execute(
@@ -377,11 +246,7 @@ class SkydiveA11yExecutor(private val appContext: Context) {
             }
             is ResolvedAction.Key -> executeKey(service, action.keyCode)
             is ResolvedAction.Text -> executeText(service, action.text)
-            is ResolvedAction.TapText -> {
-                val pt = findTextPoint(action.text, physW, physH)
-                    ?: return ExecResult(false, "text_not_found", action.text)
-                execute(ResolvedAction.Tap(pt.first, pt.second), physW, physH, safetyGuard, allowSettings)
-            }
+            is ResolvedAction.TapText -> ExecResult(false, "unresolved_target")
             is ResolvedAction.LaunchApp -> launchApp(action.app, safetyGuard, allowSettings)
             is ResolvedAction.Sleep -> {
                 val ms = action.ms.coerceIn(0L, 30_000L)
@@ -428,14 +293,7 @@ class SkydiveA11yExecutor(private val appContext: Context) {
                 val node = findFocusedInput(service) ?: return ExecResult(false, "no_focused_input")
                 try {
                     if (!node.isEditable || node.isPassword) return ExecResult(false, "delete_unsupported")
-                    val current = if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) ""
-                    else node.text?.toString().orEmpty()
-                    val next = if (current.isNotEmpty()) current.dropLast(1) else ""
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
-                    }
-                    if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) ExecResult(true)
-                    else ExecResult(false, "delete_failed")
+                    editFocusedText(node, insertion = null)
                 } finally {
                     releaseNode(node)
                 }
@@ -461,14 +319,8 @@ class SkydiveA11yExecutor(private val appContext: Context) {
                 return ExecResult(false, "safety_blocked", "secret_field")
             }
             if (node.isEditable && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }) {
-                val existing = if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) ""
-                else node.text?.toString().orEmpty()
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, existing + text)
-                }
-                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    return ExecResult(true)
-                }
+                // A rejected action can still have reached the editor. Never replay it via paste.
+                return editFocusedText(node, text)
             }
             if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }) {
                 val myGen = pasteGen.incrementAndGet()
@@ -496,6 +348,40 @@ class SkydiveA11yExecutor(private val appContext: Context) {
         } finally {
             releaseNode(node)
         }
+    }
+
+    private fun editFocusedText(node: AccessibilityNodeInfo, insertion: String?): ExecResult {
+        fun currentText() = if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) ""
+            else node.text?.toString().orEmpty()
+        val before = currentText()
+        val edit = SkydiveTextEdit.plan(before, node.textSelectionStart, node.textSelectionEnd, insertion)
+            ?: return ExecResult(false, "invalid_selection")
+        if (edit.value != before) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, edit.value)
+            }
+            val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            val failure = if (insertion == null) "delete_failed" else "text_failed"
+            // One same-node readback can resolve a false acknowledgement without another write.
+            val refreshed = runCatching { node.refresh() }.getOrDefault(false)
+            if (!refreshed || node.isPassword || currentText() != edit.value) {
+                // A stale or app-formatted value cannot disprove an accepted insertion.
+                return if (accepted) ExecResult(true) else ExecResult(false, failure)
+            }
+        } else if (insertion == null) {
+            return ExecResult(true)
+        }
+        // SET_TEXT normally places the caret at the end, even after editing in the middle.
+        if (node.isFocused && (node.textSelectionStart != edit.caret || node.textSelectionEnd != edit.caret) &&
+            node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_SELECTION }
+        ) {
+            val selection = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, edit.caret)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, edit.caret)
+            }
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selection) }
+        }
+        return ExecResult(true)
     }
 
     private fun launchApp(
@@ -624,8 +510,6 @@ class SkydiveA11yExecutor(private val appContext: Context) {
     }
 
     companion object {
-        private const val MAX_SCAN_NODES = 450
-        private const val MAX_CONTEXT_ITEMS = 35
         private const val MAX_DRAG_POINTS = 64
         private val PACKAGE_REGEX = Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+")
     }

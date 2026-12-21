@@ -504,13 +504,21 @@ internal class SkydiveStreamSession(private val context: Context) {
         } else {
             displays.getDisplay(Display.DEFAULT_DISPLAY)
         }) ?: throw SessionFault("displayMissing")
+        val displayId = targetDisplay.displayId
+        fun checkTarget() {
+            if (!active || sessionGen.get() != gen || targetDisplayId != displayId) throw SessionFault("cancelled")
+        }
+        checkTarget()
         val launchedPkg = launchAppOnDisplay(query, extraCandidates, denyPackages, targetDisplay)
-        sleepChecked(150L, gen)
-        val topPkg = queryTopPackage(targetDisplayId) ?: launchedPkg
+        val topPkg = observeSkydiveLaunch(launchedPkg, SystemClock::uptimeMillis, { sleepChecked(it, gen) }) {
+            checkTarget()
+            queryTopPackage(displayId)
+        }
+        checkTarget()
         Bundle().apply {
             putBoolean(Proto.OK, true)
             putString(Proto.PKG, launchedPkg)
-            putString(Proto.SKYDIVE_TOP_PKG, topPkg)
+            topPkg?.let { putString(Proto.SKYDIVE_TOP_PKG, it) }
             putBoolean(Proto.SKYDIVE_LOCKED, false)
         }
     }
@@ -1075,16 +1083,10 @@ internal class SkydiveStreamSession(private val context: Context) {
     }
 
     private fun injectText(displayId: Int, text: String, gen: Long) {
-        if (isPureAsciiPrintable(text)) {
+        val remaining = if (isPureAsciiPrintable(text)) {
             val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
-            val chunks = chunkUtf8(text, 300)
-            var allDirect = true
-            for (chunk in chunks) {
-                val events = kcm.getEvents(chunk.toCharArray())
-                if (events == null) {
-                    allDirect = false
-                    break
-                }
+            typeSkydiveAsciiPrefix(text) { chunk ->
+                val events = kcm.getEvents(chunk.toCharArray()) ?: return@typeSkydiveAsciiPrefix false
                 for (ev in events) {
                     val now = SystemClock.uptimeMillis()
                     val key = KeyEvent(
@@ -1093,12 +1095,13 @@ internal class SkydiveStreamSession(private val context: Context) {
                     )
                     injectEvent(displayId, key)
                 }
+                true
             }
-            if (allDirect) return
-        }
+        } else text
+        if (remaining.isEmpty()) return
 
         // Non-ASCII (Chinese / Emoji / unmapped chars): IClipboard write + KEYCODE_PASTE + 250ms async restore.
-        val limited = truncateUtf8(text, MAX_PASTE_BYTES)
+        val limited = truncateUtf8(remaining, MAX_PASTE_BYTES)
         val myGen = pasteGen.incrementAndGet()
         val previousClip = runCatching { getPrimaryClip() }.getOrNull()
         val wrote = setPrimaryClip(ClipData.newPlainText("dsh_skydive", limited))
@@ -1488,17 +1491,6 @@ internal class SkydiveStreamSession(private val context: Context) {
             return true
         }
 
-        private fun chunkUtf8(text: String, maxBytes: Int): List<String> {
-            val result = ArrayList<String>()
-            var start = 0
-            while (start < text.length) {
-                val end = minOf(start + maxBytes, text.length)
-                result += text.substring(start, end)
-                start = end
-            }
-            return result
-        }
-
         private fun truncateUtf8(text: String, maxBytes: Int): String {
             val bytes = text.toByteArray(Charsets.UTF_8)
             if (bytes.size <= maxBytes) return text
@@ -1518,4 +1510,34 @@ internal class SkydiveStreamSession(private val context: Context) {
             return sb.toString()
         }
     }
+}
+
+/** The launch was already sent. Only a package observed on that display belongs in the reply. */
+internal inline fun observeSkydiveLaunch(
+    target: String,
+    nowMs: () -> Long,
+    waitMs: (Long) -> Unit,
+    topPackage: () -> String?,
+): String? {
+    val deadline = nowMs() + 150L
+    var observed = topPackage()
+    repeat(3) {
+        if (observed == target) return observed
+        val remaining = deadline - nowMs()
+        if (remaining <= 0L) return observed
+        waitMs(minOf(50L, remaining))
+        observed = topPackage()
+    }
+    return observed
+}
+
+/** An unmappable chunk has emitted no events. Only it and the following text need pasting. */
+internal inline fun typeSkydiveAsciiPrefix(text: String, typeChunk: (String) -> Boolean): String {
+    var offset = 0
+    while (offset < text.length) {
+        val end = minOf(offset + 300, text.length)
+        if (!typeChunk(text.substring(offset, end))) return text.substring(offset)
+        offset = end
+    }
+    return ""
 }

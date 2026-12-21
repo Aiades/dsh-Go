@@ -897,6 +897,9 @@ class SkydiveAnnotationOverlay(
     private var feedback: SkydiveScreenFeedback? = null
     private var attachedWm: WindowManager? = null
     @Volatile private var canvasView: AnnotationCanvasView? = null
+    @Volatile private var passThroughId = -1
+
+    fun isPassThroughWindow(id: Int): Boolean = id >= 0 && id == passThroughId
 
     fun count(): Int = store.count()
 
@@ -1104,12 +1107,20 @@ class SkydiveAnnotationOverlay(
                 feedback = layer
                 attachedWm = target.windowManager
                 canvasView = view
+                view.post {
+                    if (canvasView !== view || !view.isAttachedToWindow) return@post
+                    val node = view.createAccessibilityNodeInfo() ?: return@post
+                    passThroughId = node.windowId
+                    @Suppress("DEPRECATION")
+                    if (Build.VERSION.SDK_INT < 33) node.recycle()
+                }
                 return
             }
         }
     }
 
     private fun detachOnMain() {
+        passThroughId = -1
         val view = feedback ?: canvasView
         feedback = null
         val wm = attachedWm

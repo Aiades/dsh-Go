@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.SystemClock
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.BuiltinAudioDecoderFactoryFactory
@@ -85,6 +86,7 @@ class SkydiveWebRtcSession(
     private val packer = H264AnnexBPacker()
     @Volatile private var videoPaused = false
     private val lastEmitElapsedNs = AtomicLong(0L)
+    private val lastEmitUptimeMs = AtomicLong(0L)
     private val lastTimestampNs = AtomicLong(0L)
     private val framesSubmitted = AtomicLong(0L)
     private val keyFramesSubmitted = AtomicLong(0L)
@@ -378,6 +380,9 @@ class SkydiveWebRtcSession(
         return result.get()
     }
 
+    /** Same [SystemClock.uptimeMillis] clock source as [SkydiveUiAssist]'s pending action timestamp. */
+    internal fun sentFrameSince(uptimeMs: Long): Boolean = lastEmitUptimeMs.get() >= uptimeMs
+
     fun frameStats(): FrameStats {
         val now = System.nanoTime()
         val fps = synchronized(fpsLock) {
@@ -582,6 +587,7 @@ class SkydiveWebRtcSession(
             encFactory.enqueueAndTrigger(packed, tsNs, observer)
             val now = System.nanoTime()
             lastEmitElapsedNs.set(now)
+            lastEmitUptimeMs.set(SystemClock.uptimeMillis())
             framesSubmitted.incrementAndGet()
             if (packed.isKeyFrame) {
                 keyFramesSubmitted.incrementAndGet()

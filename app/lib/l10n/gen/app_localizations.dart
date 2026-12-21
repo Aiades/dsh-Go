@@ -49749,13 +49749,13 @@ abstract class L10n {
   /// No description provided for @skydiveContext.
   ///
   /// In zh, this message translates to:
-  /// **'提供首屏控件位置'**
+  /// **'智能界面辅助'**
   String get skydiveContext;
 
   /// No description provided for @skydiveContextHint.
   ///
   /// In zh, this message translates to:
-  /// **'无障碍可用时，附带首屏控件坐标以便定位'**
+  /// **'通过同屏无障碍信息定位控件、核对操作结果。仅随你的文字指令附上匹配控件提示。'**
   String get skydiveContextHint;
 
   /// No description provided for @skydiveInitialApp.

@@ -138,6 +138,7 @@ class _LabFakeChannel extends SkydiveChannel {
       'speed': speed.wire,
       'reasoning': reasoning.wire,
       'maxDurationSec': maxDurationSec,
+      'uiContext': uiContext,
       'voiceEnabled': voiceEnabled,
       'voicePlayback': voicePlayback,
       'drawingEnabled': drawingEnabled,
@@ -611,6 +612,47 @@ void main() {
     await tester.drag(find.byKey(const ValueKey('skydive-voice-switch')), const Offset(0, -460));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('skydive-stop-button')).hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('smart UI assistance follows the selected display and is fixed for a running session', (tester) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream);
+    await _pumpLab(
+      tester,
+      channel: channel,
+      voice: _LabFakeVoiceBridge(VoicePermission.granted),
+      creds: const SkydiveCredentials(accessToken: 'tok_lab', accountId: 'acct_lab', expiresAt: 9999999999),
+    );
+    await tester.tap(find.text('高级选项'));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('skydive-ui-context-switch'));
+    expect(find.text('智能界面辅助'), findsOneWidget);
+    expect(find.textContaining('仅随你的文字指令'), findsOneWidget);
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    await tester.tap(find.text('打开设置查看电池'));
+    await tester.pumpAndSettle();
+
+    for (final (mode, enabled) in [
+      ('后台虚拟屏（特权·不打扰）', false),
+      ('主屏无障碍操控（免特权）', true),
+      ('主屏特权操控（所见即所得）', false),
+    ]) {
+      await tester.tap(find.byKey(const ValueKey('skydive-capture-mode-row')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(mode));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(toggle).onChanged, isNotNull);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(toggle).value, enabled);
+      await tester.tap(find.byKey(const ValueKey('skydive-start-button')));
+      await settlePhone(tester);
+      expect(channel.starts.last['uiContext'], enabled);
+      expect(tester.widget<Switch>(toggle).onChanged, isNull);
+      await tester.tap(find.byKey(const ValueKey('skydive-stop-button')));
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('pointer and phone edge glow can be changed separately from drawing', (tester) async {

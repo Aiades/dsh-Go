@@ -27212,10 +27212,10 @@ class L10nZh extends L10n {
   String get skydiveSettingsHint => '只放行系统设置，仍保护金融和安全页面';
 
   @override
-  String get skydiveContext => '提供首屏控件位置';
+  String get skydiveContext => '智能界面辅助';
 
   @override
-  String get skydiveContextHint => '无障碍可用时，附带首屏控件坐标以便定位';
+  String get skydiveContextHint => '通过同屏无障碍信息定位控件、核对操作结果。仅随你的文字指令附上匹配控件提示。';
 
   @override
   String get skydiveInitialApp => '后台屏初始包名（可选）';
