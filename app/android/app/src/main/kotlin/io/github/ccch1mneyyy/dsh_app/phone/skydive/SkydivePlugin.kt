@@ -183,6 +183,22 @@ class SkydivePlugin :
                     controller.setSpeakerMuted(muted)
                 }
             }
+            "clearAnnotations" -> runAsync(shortControl = true, result = result) {
+                controller.clearAnnotations()
+            }
+            "resolveConfirm" -> {
+                val commandId = call.argument<String>("commandId")
+                val approved = call.argument<Boolean>("approved") == true
+                runAsync(shortControl = true, result = result) {
+                    controller.resolveConfirm(commandId, approved)
+                }
+            }
+            "sendAudioClear" -> runAsync(shortControl = true, result = result) {
+                controller.sendAudioClear()
+            }
+            "openOverlaySettings" -> runAsync(shortControl = true, result = result) {
+                controller.openOverlaySettings()
+            }
             "stopSession" -> runAsync(shortControl = true, result = result) {
                 controller.stopSession("user_stopped")
             }

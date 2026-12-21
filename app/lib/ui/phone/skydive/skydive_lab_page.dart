@@ -314,7 +314,10 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
           onToggleExperimental: (v) => unawaited(_ctrl.setUseAsExperimentalChannel(v)),
           onToggleVoice: (v) => unawaited(_toggleVoice(v)),
           onToggleVoicePlayback: (v) => unawaited(_ctrl.setVoicePlayback(v)),
+          onToggleDrawing: (v) => unawaited(_ctrl.setDrawingEnabled(v)),
+          onToggleOverlay: (v) => unawaited(_ctrl.setOverlayEnabled(v)),
           onOpenVoiceSettings: () => unawaited(_ctrl.openVoiceSettings()),
+          onOpenOverlaySettings: () => unawaited(_ctrl.openOverlaySettings()),
           onPickMode: () => unawaited(_pickCaptureMode()),
         ),
         _cardGap,
@@ -343,6 +346,9 @@ class _SkydiveLabPageState extends ConsumerState<SkydiveLabPage> {
           onStop: () => unawaited(_ctrl.stopSession()),
           onToggleMicMute: () => unawaited(_ctrl.setMicMuted(!state.micMuted)),
           onToggleSpeakerMute: () => unawaited(_ctrl.setSpeakerMuted(!state.speakerMuted)),
+          onClearAnnotations: () => unawaited(_ctrl.clearAnnotations()),
+          onSendAudioClear: () => unawaited(_ctrl.sendAudioClear()),
+          onResolveConfirm: (approved) => unawaited(_ctrl.resolveConfirm(approved)),
           onSendFollowUp: () => unawaited(_sendFollowUp()),
           onHandoff: () => unawaited(_ctrl.handoffToMain()),
         ),
@@ -618,7 +624,10 @@ class _ChannelVoiceSection extends StatelessWidget {
     required this.onToggleExperimental,
     required this.onToggleVoice,
     required this.onToggleVoicePlayback,
+    required this.onToggleDrawing,
+    required this.onToggleOverlay,
     required this.onOpenVoiceSettings,
+    required this.onOpenOverlaySettings,
     required this.onPickMode,
   });
 
@@ -627,7 +636,10 @@ class _ChannelVoiceSection extends StatelessWidget {
   final ValueChanged<bool> onToggleExperimental;
   final ValueChanged<bool> onToggleVoice;
   final ValueChanged<bool> onToggleVoicePlayback;
+  final ValueChanged<bool> onToggleDrawing;
+  final ValueChanged<bool> onToggleOverlay;
   final VoidCallback onOpenVoiceSettings;
+  final VoidCallback onOpenOverlaySettings;
   final VoidCallback onPickMode;
 
   @override
@@ -642,6 +654,9 @@ class _ChannelVoiceSection extends StatelessWidget {
       SkydiveCaptureMode.mainPrivileged => '主屏录屏 + 特权高精准注入',
       SkydiveCaptureMode.mainA11y => native.a11yConnected ? '主屏录屏 + 无障碍已连接' : '主屏录屏 + 需开启无障碍服务',
     };
+    final overlayNeedsPermission = (state.drawingEnabled || state.overlayEnabled) &&
+        native.ready &&
+        !native.overlayAvailable;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -696,6 +711,38 @@ class _ChannelVoiceSection extends StatelessWidget {
                 ),
               ),
             ),
+            MergeSemantics(
+              child: ListPageRow(
+                icon: AppIcons.readScreen,
+                title: '屏幕画图与标记',
+                subtitle: '允许模型在屏幕透明层实时画框、手绘笔迹与文字注记',
+                subtitleMaxLines: 2,
+                onTap: () => onToggleDrawing(!state.drawingEnabled),
+                trailing: Switch(
+                  key: const ValueKey('skydive-drawing-switch'),
+                  value: state.drawingEnabled,
+                  onChanged: feelToggle(onToggleDrawing),
+                ),
+              ),
+            ),
+            MergeSemantics(
+              child: ListPageRow(
+                icon: AppIcons.dndMode,
+                title: '跨应用悬浮互动胶囊',
+                subtitle: native.overlayMode == 'accessibility'
+                    ? '已就绪（无障碍透明层）· 任意应用上方实时字幕与快捷回复'
+                    : native.overlayMode == 'application'
+                    ? '已就绪（系统悬浮窗）· 任意应用上方实时字幕与快捷回复'
+                    : '在任意应用上方展示实时状态、快捷打字追问与确认操作',
+                subtitleMaxLines: 2,
+                onTap: () => onToggleOverlay(!state.overlayEnabled),
+                trailing: Switch(
+                  key: const ValueKey('skydive-overlay-switch'),
+                  value: state.overlayEnabled,
+                  onChanged: feelToggle(onToggleOverlay),
+                ),
+              ),
+            ),
             ListPageRow(
               key: const ValueKey('skydive-capture-mode-row'),
               icon: AppIcons.dndMode,
@@ -714,6 +761,17 @@ class _ChannelVoiceSection extends StatelessWidget {
             text: notice,
             margin: _noteMargin,
             action: state.micPermissionBlocked ? FixButton(label: '去设置', onPressed: onOpenVoiceSettings) : null,
+          ),
+        ],
+        if (overlayNeedsPermission) ...[
+          _noteGap,
+          PhoneNote(
+            key: const ValueKey('skydive-overlay-permission-note'),
+            tone: NoteTone.info,
+            icon: AppIcons.dndMode,
+            text: '当前未连接无障碍且未授予悬浮窗权限，跨应用画板与悬浮胶囊将自动回落应用内反馈。',
+            margin: _noteMargin,
+            action: FixButton(label: '去开启', onPressed: onOpenOverlaySettings),
           ),
         ],
       ],
@@ -790,6 +848,9 @@ class _LiveControlSection extends StatelessWidget {
     required this.onStop,
     required this.onToggleMicMute,
     required this.onToggleSpeakerMute,
+    required this.onClearAnnotations,
+    required this.onSendAudioClear,
+    required this.onResolveConfirm,
     required this.onSendFollowUp,
     required this.onHandoff,
   });
@@ -805,6 +866,9 @@ class _LiveControlSection extends StatelessWidget {
   final VoidCallback onStop;
   final VoidCallback onToggleMicMute;
   final VoidCallback onToggleSpeakerMute;
+  final VoidCallback onClearAnnotations;
+  final VoidCallback onSendAudioClear;
+  final ValueChanged<bool> onResolveConfirm;
   final VoidCallback onSendFollowUp;
   final VoidCallback onHandoff;
 
@@ -878,6 +942,142 @@ class _LiveControlSection extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(color: colors.textTertiary),
+                    ),
+                  ],
+                  if (state.reconnectNotice case final notice? when notice.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: colors.warningContainer,
+                        shape: RoundedSuperellipseBorder(borderRadius: AppShape.radiusMd),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Text(
+                          notice,
+                          style: theme.textTheme.bodySmall?.copyWith(color: colors.onWarningContainer),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (state.pendingConfirm case final confirm?) ...[
+                    const SizedBox(height: 10),
+                    DecoratedBox(
+                      key: const ValueKey('skydive-confirm-card'),
+                      decoration: ShapeDecoration(
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.07)
+                            : scheme.primaryContainer.withValues(alpha: 0.35),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: AppShape.radiusMd,
+                          side: BorderSide(color: scheme.primary.withValues(alpha: 0.35), width: 0.75),
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              '等待你的确认',
+                              style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              confirm.prompt,
+                              style: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                FilledButton.tonal(
+                                  key: const ValueKey('skydive-confirm-deny'),
+                                  onPressed: () => onResolveConfirm(false),
+                                  style: _capsuleButtonStyle(
+                                    compact: true,
+                                    backgroundColor: colors.dangerContainer,
+                                    foregroundColor: colors.onDangerContainer,
+                                  ),
+                                  child: const Text('拒绝'),
+                                ),
+                                const SizedBox(width: 8),
+                                FilledButton(
+                                  key: const ValueKey('skydive-confirm-allow'),
+                                  onPressed: () => onResolveConfirm(true),
+                                  style: _capsuleButtonStyle(compact: true),
+                                  child: const Text('允许继续'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (state.messages.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    DecoratedBox(
+                      key: const ValueKey('skydive-messages-box'),
+                      decoration: ShapeDecoration(
+                        color: dark
+                            ? Colors.white.withValues(alpha: 0.04)
+                            : scheme.surfaceContainerHighest.withValues(alpha: 0.4),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: AppShape.radiusMd,
+                          side: BorderSide(
+                            color: scheme.outlineVariant.withValues(alpha: dark ? 0.25 : 0.35),
+                            width: 0.5,
+                          ),
+                        ),
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 168),
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.all(10),
+                          itemCount: state.messages.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 6),
+                          itemBuilder: (context, index) {
+                            final msg = state.messages[index];
+                            final isUser = msg.role == 'user';
+                            return Align(
+                              alignment: isUser ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
+                              child: DecoratedBox(
+                                decoration: ShapeDecoration(
+                                  color: isUser
+                                      ? scheme.primary.withValues(alpha: dark ? 0.28 : 0.14)
+                                      : (dark
+                                            ? Colors.white.withValues(alpha: 0.07)
+                                            : scheme.surface.withValues(alpha: 0.9)),
+                                  shape: RoundedSuperellipseBorder(borderRadius: AppShape.radiusSm),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (msg.streaming) ...[
+                                        const StatusDot(tone: StatusTone.busy, size: 6),
+                                        const SizedBox(width: 6),
+                                      ],
+                                      Flexible(
+                                        child: Text(
+                                          msg.text,
+                                          style: theme.textTheme.bodySmall?.copyWith(
+                                            color: isUser ? scheme.onSurface : scheme.onSurfaceVariant,
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                     ),
                   ],
                   const SizedBox(height: 12),
@@ -960,7 +1160,22 @@ class _LiveControlSection extends StatelessWidget {
                             icon: const Icon(AppIcons.readAloud, size: 16),
                             label: Text(state.speakerMuted ? '外放静音' : '外放开启'),
                           ),
+                          FilledButton.tonalIcon(
+                            key: const ValueKey('skydive-audio-clear-button'),
+                            onPressed: onSendAudioClear,
+                            style: _capsuleButtonStyle(compact: true),
+                            icon: const Icon(AppIcons.stop, size: 15),
+                            label: const Text('打断播报'),
+                          ),
                         ],
+                        if (state.drawingCount > 0)
+                          FilledButton.tonalIcon(
+                            key: const ValueKey('skydive-clear-annotations-button'),
+                            onPressed: onClearAnnotations,
+                            style: _capsuleButtonStyle(compact: true),
+                            icon: const Icon(AppIcons.clearAll, size: 16),
+                            label: Text('清除标记 (${state.drawingCount})'),
+                          ),
                         FilledButton.tonalIcon(
                           key: const ValueKey('skydive-stop-button'),
                           onPressed: onStop,
@@ -1023,6 +1238,7 @@ class _LiveControlSection extends StatelessWidget {
 
   static (StatusTone, String) _phaseBadge(SkydiveState state) => switch (state.phase) {
     'starting' || 'connecting' => (StatusTone.busy, '连接中'),
+    'reconnecting' => (StatusTone.warn, '重连中'),
     'streaming' => (StatusTone.ok, state.activeVoiceEnabled ? '语音控屏中' : '运行中'),
     'paused_safety' => (StatusTone.warn, '安全暂停'),
     'stopping' => (StatusTone.busy, '停止中'),

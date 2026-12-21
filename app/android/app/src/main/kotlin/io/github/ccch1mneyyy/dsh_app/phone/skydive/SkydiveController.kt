@@ -168,6 +168,45 @@ class SkydiveController(
     @Volatile private var active: ActiveSession? = null
 
     private val a11yExecutor = SkydiveA11yExecutor(appContext)
+    private val overlayHost = SkydiveOverlayHost(appContext)
+    private val annotationOverlay = SkydiveAnnotationOverlay(overlayHost)
+    private val hudOverlay = SkydiveHudOverlay(
+        host = overlayHost,
+        callbacks = object : SkydiveHudOverlay.Callbacks {
+            override fun onToggleMicMute() {
+                asyncExecutor.execute {
+                    val cur = active ?: return@execute
+                    if (!cur.stopping.get() && cur.params.voiceEnabled) {
+                        setMicMuted(!cur.micMuted)
+                    }
+                }
+            }
+
+            override fun onSendText(text: String) {
+                asyncExecutor.execute {
+                    sendInstruction(text)
+                }
+            }
+
+            override fun onClearAnnotations() {
+                asyncExecutor.execute {
+                    clearAnnotations()
+                }
+            }
+
+            override fun onResolveConfirm(commandId: String, approved: Boolean) {
+                asyncExecutor.execute {
+                    resolveConfirm(commandId, approved)
+                }
+            }
+
+            override fun onStop() {
+                asyncExecutor.execute {
+                    stopSession("user_stopped")
+                }
+            }
+        },
+    )
     private val commandExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "dsh-skydive-cmd").apply { isDaemon = true }
     }
@@ -184,6 +223,7 @@ class SkydiveController(
         val (physW, physH) = physicalDisplaySize()
         val rec = computeStreamSize(physW, physH, DEFAULT_MAX_LONG_EDGE)
         val priv = runCatching { BackgroundControl.get(appContext).privilegedSummary() }.getOrNull()
+        val overlay = overlayHost.overlayStatus()
         val cur = active
         val isActive = cur != null && !cur.stopping.get()
         val voiceActive = isActive && cur!!.params.voiceEnabled
@@ -201,7 +241,15 @@ class SkydiveController(
             "voiceEnabled" to voiceActive,
             "micMuted" to (if (voiceActive) cur!!.micMuted else false),
             "speakerMuted" to (if (voiceActive) cur!!.speakerMuted else true),
+            "overlayMode" to (overlay["mode"] as? String ?: SkydiveOverlayHost.MODE_NONE),
+            "overlayAvailable" to (overlay["available"] == true),
+            "drawingCount" to annotationOverlay.count(),
         )
+    }
+
+    fun openOverlaySettings(): Map<String, Any?> {
+        val opened = overlayHost.openOverlaySettings()
+        return mapOf("ok" to opened)
     }
 
     // ---- POC 1: probe ------------------------------------------------------
@@ -453,6 +501,16 @@ class SkydiveController(
 
             // Establish WebRTC + /realtime/sd handshake.
             emitPhase(session, PHASE_CONNECTING)
+            if (params.drawingEnabled) {
+                annotationOverlay.attach(session.streamW, session.streamH)
+            }
+            if (params.overlayEnabled && !params.once) {
+                hudOverlay.show(
+                    initialPhase = PHASE_CONNECTING,
+                    voice = params.voiceEnabled,
+                    initialMicMuted = session.micMuted,
+                )
+            }
             val handshake = connectWebRtcTransport(session)
             emitVoiceState(session)
 
@@ -709,6 +767,8 @@ class SkydiveController(
 
     fun shutdown() {
         stopSession("plugin_detached")
+        annotationOverlay.detach()
+        hudOverlay.detach()
         a11yExecutor.close()
         runCatching { scheduler.shutdownNow() }
         runCatching { commandExecutor.shutdownNow() }
@@ -1586,11 +1646,37 @@ class SkydiveController(
         return onDrawingCommandHook(session, commandId, cmd)
     }
 
-    // Overridden/wired to native annotation overlay in Commit 2.
-    private fun onDrawingCommandHook(session: ActiveSession, commandId: String, cmd: SkydiveCommand): String? = null
-    private fun onLabelPreviewHook(session: ActiveSession, commandId: String, text: String) = Unit
-    private fun onPreviewCancelledHook(session: ActiveSession, commandId: String) = Unit
-    private fun onClearAnnotationsHook(session: ActiveSession) = Unit
+    private fun onDrawingCommandHook(session: ActiveSession, commandId: String, cmd: SkydiveCommand): String? {
+        return when (val res = annotationOverlay.applyCommand(commandId, cmd)) {
+            is SkydiveAnnotationStore.ApplyResult.Ok -> {
+                if (res.changed) {
+                    hudOverlay.updateDrawingCount(res.count)
+                    emitDrawingState(res.count)
+                }
+                null
+            }
+            is SkydiveAnnotationStore.ApplyResult.Error -> res.code
+        }
+    }
+
+    private fun onLabelPreviewHook(session: ActiveSession, commandId: String, text: String) {
+        if (session.params.drawingEnabled) {
+            annotationOverlay.setPreviewLabel(commandId, text)
+        }
+        if (session.params.overlayEnabled && !session.params.once) {
+            hudOverlay.updateSubtitle(text)
+        }
+    }
+
+    private fun onPreviewCancelledHook(session: ActiveSession, commandId: String) {
+        annotationOverlay.removePreviewLabel(commandId)
+    }
+
+    private fun onClearAnnotationsHook(session: ActiveSession) {
+        annotationOverlay.clearAll()
+        hudOverlay.updateDrawingCount(0)
+        emitDrawingState(0)
+    }
 
     private fun shouldResampleEnvironmentAfter(action: ResolvedAction): Boolean = when (action) {
         is ResolvedAction.LaunchApp,
@@ -2006,6 +2092,12 @@ class SkydiveController(
         cancelDisconnectGrace(session)
         cancelPendingConfirm(session)
         session.streamingPreviews.clear()
+        val hadDrawings = annotationOverlay.count() > 0
+        annotationOverlay.detach()
+        hudOverlay.detach()
+        if (hadDrawings) {
+            emitDrawingState(0)
+        }
 
         session.telemetryFuture?.cancel(false)
         session.telemetryFuture = null
@@ -2093,6 +2185,9 @@ class SkydiveController(
 
     private fun emitPhase(session: ActiveSession, phase: String) {
         session.phase = phase
+        if (session.params.overlayEnabled && !session.params.once && phase != PHASE_STOPPING && phase != PHASE_IDLE) {
+            hudOverlay.updatePhase(phase)
+        }
         emitEvent(
             linkedMapOf(
                 "type" to "phase",
@@ -2142,6 +2237,9 @@ class SkydiveController(
     }
 
     private fun emitVoiceState(session: ActiveSession) {
+        if (session.params.overlayEnabled && !session.params.once) {
+            hudOverlay.updateVoiceState(session.params.voiceEnabled, session.micMuted)
+        }
         emitEvent(
             linkedMapOf(
                 "type" to "voice_state",
@@ -2166,6 +2264,10 @@ class SkydiveController(
     }
 
     private fun emitLabel(text: String, streaming: Boolean, source: String, labelId: String? = null) {
+        val cur = active
+        if (cur != null && cur.params.overlayEnabled && !cur.params.once) {
+            hudOverlay.updateSubtitle(text)
+        }
         emitEvent(
             linkedMapOf(
                 "type" to "label",
@@ -2179,6 +2281,10 @@ class SkydiveController(
     }
 
     private fun emitConfirmRequest(commandId: String, prompt: String) {
+        val cur = active
+        if (cur != null && cur.params.overlayEnabled && !cur.params.once) {
+            hudOverlay.showConfirm(commandId, prompt)
+        }
         emitEvent(
             linkedMapOf(
                 "type" to "confirm_request",
@@ -2190,6 +2296,7 @@ class SkydiveController(
     }
 
     private fun emitConfirmResolved(commandId: String, approved: Boolean, reason: String?) {
+        hudOverlay.hideConfirm(commandId)
         emitEvent(
             linkedMapOf(
                 "type" to "confirm_resolved",
@@ -2201,7 +2308,21 @@ class SkydiveController(
         )
     }
 
+    private fun emitDrawingState(count: Int) {
+        emitEvent(
+            linkedMapOf(
+                "type" to "drawing_state",
+                "count" to count.coerceAtLeast(0),
+                "timestampMs" to System.currentTimeMillis(),
+            ),
+        )
+    }
+
     private fun emitReconnect(attempt: Int, maxAttempts: Int, reason: String, delayMs: Long) {
+        val cur = active
+        if (cur != null && cur.params.overlayEnabled && !cur.params.once) {
+            hudOverlay.updatePhase(PHASE_RECONNECTING, statusHint = "重连中 $attempt/$maxAttempts")
+        }
         emitEvent(
             linkedMapOf(
                 "type" to "reconnect",

@@ -83,6 +83,9 @@ class SkydiveNativeStatus {
     this.voiceEnabled = false,
     this.micMuted = false,
     this.speakerMuted = true,
+    this.overlayMode = 'none',
+    this.overlayAvailable = false,
+    this.drawingCount = 0,
     this.error,
   });
 
@@ -100,7 +103,10 @@ class SkydiveNativeStatus {
       micPermissionGranted = false,
       voiceEnabled = false,
       micMuted = false,
-      speakerMuted = true;
+      speakerMuted = true,
+      overlayMode = 'none',
+      overlayAvailable = false,
+      drawingCount = 0;
 
   factory SkydiveNativeStatus.fromMap(Map<Object?, Object?> map) => SkydiveNativeStatus(
     ready: true,
@@ -117,6 +123,9 @@ class SkydiveNativeStatus {
     voiceEnabled: _flag(map['voiceEnabled']),
     micMuted: _flag(map['micMuted']),
     speakerMuted: map.containsKey('speakerMuted') ? _flag(map['speakerMuted']) : true,
+    overlayMode: _text(map['overlayMode']) ?? 'none',
+    overlayAvailable: _flag(map['overlayAvailable']),
+    drawingCount: _int(map['drawingCount']) ?? 0,
     error: _text(map['error']),
   );
 
@@ -134,6 +143,9 @@ class SkydiveNativeStatus {
   final bool voiceEnabled;
   final bool micMuted;
   final bool speakerMuted;
+  final String overlayMode;
+  final bool overlayAvailable;
+  final int drawingCount;
   final String? error;
 }
 
@@ -258,6 +270,30 @@ sealed class SkydiveEvent {
         micMuted: _flag(raw['micMuted']),
         speakerMuted: raw.containsKey('speakerMuted') ? _flag(raw['speakerMuted']) : true,
       ),
+      'label' => SkydiveLabelEvent(
+        text: _text(raw['text']) ?? '',
+        streaming: _flag(raw['streaming']),
+        source: _text(raw['source']) ?? 'label',
+        labelId: _text(raw['labelId']),
+        timestampMs: _int(raw['timestampMs']),
+      ),
+      'confirm_request' => SkydiveConfirmRequestEvent(
+        commandId: _text(raw['commandId']) ?? '',
+        prompt: _text(raw['prompt']) ?? '需要确认是否继续操作',
+      ),
+      'confirm_resolved' => SkydiveConfirmResolvedEvent(
+        commandId: _text(raw['commandId']) ?? '',
+        approved: _flag(raw['approved']),
+        reason: _text(raw['reason']),
+      ),
+      'drawing_state' => SkydiveDrawingStateEvent(
+        count: _int(raw['count']) ?? 0,
+      ),
+      'reconnect' => SkydiveReconnectEvent(
+        attempt: _int(raw['attempt']) ?? 1,
+        maxAttempts: _int(raw['maxAttempts']) ?? 5,
+        reason: _text(raw['reason']),
+      ),
       'stopped' => SkydiveStoppedEvent(
         reason: _text(raw['reason']) ?? _text(raw['stopReason']) ?? 'stopped',
         completed: _flag(raw['completed']),
@@ -357,6 +393,51 @@ final class SkydiveVoiceStateEvent extends SkydiveEvent {
   final bool speakerMuted;
 }
 
+final class SkydiveLabelEvent extends SkydiveEvent {
+  const SkydiveLabelEvent({
+    required this.text,
+    this.streaming = false,
+    this.source = 'label',
+    this.labelId,
+    this.timestampMs,
+  });
+
+  final String text;
+  final bool streaming;
+  final String source;
+  final String? labelId;
+  final int? timestampMs;
+}
+
+final class SkydiveConfirmRequestEvent extends SkydiveEvent {
+  const SkydiveConfirmRequestEvent({required this.commandId, required this.prompt});
+
+  final String commandId;
+  final String prompt;
+}
+
+final class SkydiveConfirmResolvedEvent extends SkydiveEvent {
+  const SkydiveConfirmResolvedEvent({required this.commandId, required this.approved, this.reason});
+
+  final String commandId;
+  final bool approved;
+  final String? reason;
+}
+
+final class SkydiveDrawingStateEvent extends SkydiveEvent {
+  const SkydiveDrawingStateEvent({required this.count});
+
+  final int count;
+}
+
+final class SkydiveReconnectEvent extends SkydiveEvent {
+  const SkydiveReconnectEvent({required this.attempt, required this.maxAttempts, this.reason});
+
+  final int attempt;
+  final int maxAttempts;
+  final String? reason;
+}
+
 final class SkydiveStoppedEvent extends SkydiveEvent {
   const SkydiveStoppedEvent({
     required this.reason,
@@ -453,6 +534,8 @@ class SkydiveChannel {
     bool uiContext = true,
     bool voiceEnabled = false,
     bool voicePlayback = true,
+    bool drawingEnabled = true,
+    bool overlayEnabled = true,
   }) async {
     try {
       final args = _sessionArgs(
@@ -470,6 +553,8 @@ class SkydiveChannel {
         uiContext: uiContext,
         voiceEnabled: voiceEnabled,
         voicePlayback: voicePlayback,
+        drawingEnabled: drawingEnabled,
+        overlayEnabled: overlayEnabled,
       );
       final raw = await _methods.invokeMethod<Object?>('startSession', args);
       if (raw is bool) return SkydiveStartResult(ok: raw);
@@ -504,6 +589,8 @@ class SkydiveChannel {
     bool uiContext = true,
     bool voiceEnabled = false,
     bool voicePlayback = true,
+    bool drawingEnabled = false,
+    bool overlayEnabled = false,
   }) async {
     try {
       final args = _sessionArgs(
@@ -521,6 +608,8 @@ class SkydiveChannel {
         uiContext: uiContext,
         voiceEnabled: voiceEnabled,
         voicePlayback: voicePlayback,
+        drawingEnabled: drawingEnabled,
+        overlayEnabled: overlayEnabled,
       );
       final raw = await _methods.invokeMapMethod<Object?, Object?>('runOnceTask', args);
       if (raw == null) {
@@ -557,6 +646,15 @@ class SkydiveChannel {
 
   Future<bool> setSpeakerMuted(bool muted) => _invokeBool('setSpeakerMuted', {'muted': muted});
 
+  Future<bool> clearAnnotations() => _invokeBool('clearAnnotations');
+
+  Future<bool> resolveConfirm({required String commandId, required bool approved}) =>
+      _invokeBool('resolveConfirm', {'commandId': commandId, 'approved': approved});
+
+  Future<bool> sendAudioClear() => _invokeBool('sendAudioClear');
+
+  Future<bool> openOverlaySettings() => _invokeBool('openOverlaySettings');
+
   Future<bool> stopSession() => _invokeBool('stopSession');
 
   Future<bool> _invokeBool(String method, [Map<String, Object?>? args]) async {
@@ -587,6 +685,8 @@ class SkydiveChannel {
     required bool uiContext,
     required bool voiceEnabled,
     required bool voicePlayback,
+    required bool drawingEnabled,
+    required bool overlayEnabled,
   }) {
     final resolvedModel = (model != null && model.trim().isNotEmpty) ? model.trim() : speed.defaultModel;
     final trimmedPkg = initialPackage?.trim();
@@ -605,6 +705,8 @@ class SkydiveChannel {
       'uiContext': uiContext,
       'voiceEnabled': voiceEnabled,
       'voicePlayback': voicePlayback,
+      'drawingEnabled': drawingEnabled,
+      'overlayEnabled': overlayEnabled,
     };
   }
 }

@@ -107,6 +107,9 @@ void main() {
             'voiceEnabled': false,
             'micMuted': false,
             'speakerMuted': true,
+            'overlayMode': 'accessibility',
+            'overlayAvailable': true,
+            'drawingCount': 2,
           },
           'probe' => {
             'ok': true,
@@ -124,7 +127,15 @@ void main() {
             'summary': '当前电量 86%',
             'topPackage': 'com.android.settings',
           },
-          'sendInstruction' || 'handoffToMain' || 'stopSession' || 'setMicMuted' || 'setSpeakerMuted' => true,
+          'sendInstruction' ||
+          'handoffToMain' ||
+          'stopSession' ||
+          'setMicMuted' ||
+          'setSpeakerMuted' ||
+          'clearAnnotations' ||
+          'resolveConfirm' ||
+          'sendAudioClear' ||
+          'openOverlaySettings' => true,
           _ => null,
         };
       });
@@ -142,6 +153,9 @@ void main() {
       expect(st.recommendedStreamWidth, 480);
       expect(st.recommendedStreamHeight, 1056);
       expect(st.micPermissionGranted, isTrue);
+      expect(st.overlayMode, 'accessibility');
+      expect(st.overlayAvailable, isTrue);
+      expect(st.drawingCount, 2);
 
       final probe = await channel.probe(
         accessToken: 'tok_a',
@@ -174,6 +188,8 @@ void main() {
         uiContext: false,
         voiceEnabled: true,
         voicePlayback: false,
+        drawingEnabled: true,
+        overlayEnabled: false,
       );
       expect(started.ok, isTrue);
       expect(started.sessionId, 'sd_live_02');
@@ -192,6 +208,8 @@ void main() {
         'uiContext': false,
         'voiceEnabled': true,
         'voicePlayback': false,
+        'drawingEnabled': true,
+        'overlayEnabled': false,
       });
 
       final task = await channel.runOnceTask(
@@ -212,6 +230,14 @@ void main() {
       expect(recorded.last.arguments, {'muted': true});
       expect(await channel.setSpeakerMuted(false), isTrue);
       expect(recorded.last.arguments, {'muted': false});
+      expect(await channel.clearAnnotations(), isTrue);
+      expect(recorded.last.method, 'clearAnnotations');
+      expect(await channel.resolveConfirm(commandId: 'cfm_1', approved: true), isTrue);
+      expect(recorded.last.arguments, {'commandId': 'cfm_1', 'approved': true});
+      expect(await channel.sendAudioClear(), isTrue);
+      expect(recorded.last.method, 'sendAudioClear');
+      expect(await channel.openOverlaySettings(), isTrue);
+      expect(recorded.last.method, 'openOverlaySettings');
       expect(await channel.handoffToMain(), isTrue);
       expect(await channel.stopSession(), isTrue);
     });
@@ -274,6 +300,50 @@ void main() {
       expect((voiceState as SkydiveVoiceStateEvent).voiceEnabled, isTrue);
       expect(voiceState.micMuted, isTrue);
       expect(voiceState.speakerMuted, isFalse);
+
+      final labelEv = SkydiveEvent.fromMap({
+        'type': 'label',
+        'text': '正在打开设置',
+        'streaming': true,
+        'source': 'preview',
+        'labelId': 'lbl_1',
+        'timestampMs': 1700000001000,
+      });
+      expect(labelEv, isA<SkydiveLabelEvent>());
+      expect((labelEv as SkydiveLabelEvent).text, '正在打开设置');
+      expect(labelEv.streaming, isTrue);
+      expect(labelEv.labelId, 'lbl_1');
+
+      final confirmReq = SkydiveEvent.fromMap({
+        'type': 'confirm_request',
+        'commandId': 'cfm_9',
+        'prompt': '确认发送消息？',
+      });
+      expect(confirmReq, isA<SkydiveConfirmRequestEvent>());
+      expect((confirmReq as SkydiveConfirmRequestEvent).commandId, 'cfm_9');
+      expect(confirmReq.prompt, '确认发送消息？');
+
+      final confirmRes = SkydiveEvent.fromMap({
+        'type': 'confirm_resolved',
+        'commandId': 'cfm_9',
+        'approved': true,
+      });
+      expect(confirmRes, isA<SkydiveConfirmResolvedEvent>());
+      expect((confirmRes as SkydiveConfirmResolvedEvent).approved, isTrue);
+
+      final drawState = SkydiveEvent.fromMap({'type': 'drawing_state', 'count': 4});
+      expect(drawState, isA<SkydiveDrawingStateEvent>());
+      expect((drawState as SkydiveDrawingStateEvent).count, 4);
+
+      final reconnect = SkydiveEvent.fromMap({
+        'type': 'reconnect',
+        'attempt': 2,
+        'maxAttempts': 5,
+        'reason': 'webrtc_failed',
+      });
+      expect(reconnect, isA<SkydiveReconnectEvent>());
+      expect((reconnect as SkydiveReconnectEvent).attempt, 2);
+      expect(reconnect.maxAttempts, 5);
 
       final stopped = SkydiveEvent.fromMap({
         'type': 'stopped',
@@ -828,6 +898,71 @@ void main() {
       );
       expect(await starting, isTrue);
       expect(container.read(skydiveStateProvider).sessionActive, isTrue);
+      expect(fakeChannel.lastMaxDurationSec, 0);
+      expect(fakeChannel.lastDrawingEnabled, isTrue);
+      expect(fakeChannel.lastOverlayEnabled, isTrue);
+    });
+
+    test('handles streaming labels, confirmations, drawing count, and reconnect notices', () async {
+      SharedPreferences.setMockInitialValues({});
+      final events = StreamController<SkydiveEvent>.broadcast();
+      addTearDown(events.close);
+      final fakeChannel = _StreamSkydiveChannel(events.stream);
+      final container = ProviderContainer(
+        overrides: [
+          skydiveChannelProvider.overrideWithValue(fakeChannel),
+          skydiveAuthServiceProvider.overrideWithValue(
+            SkydiveAuthService(
+              store: _MemoryCredStore(
+                const SkydiveCredentials(
+                  accessToken: 'tok_full',
+                  accountId: 'acct_full',
+                  planType: 'pro',
+                  expiresAt: 9999999999,
+                ),
+              ),
+              nowUnixSecs: () => 1000,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(skydiveStateProvider.notifier);
+      await ctrl.refreshStatus();
+
+      // Streaming label merges in place by labelId.
+      events.add(const SkydiveLabelEvent(text: '正在', streaming: true, labelId: 'lbl_a'));
+      events.add(const SkydiveLabelEvent(text: '正在打开设置', streaming: false, labelId: 'lbl_a'));
+      events.add(const SkydiveConfirmRequestEvent(commandId: 'cfm_7', prompt: '确认提交订单？'));
+      events.add(const SkydiveDrawingStateEvent(count: 3));
+      events.add(const SkydiveReconnectEvent(attempt: 1, maxAttempts: 5, reason: 'webrtc_failed'));
+      await Future<void>.delayed(Duration.zero);
+
+      var st = container.read(skydiveStateProvider);
+      expect(st.messages, hasLength(1));
+      expect(st.messages.single.text, '正在打开设置');
+      expect(st.messages.single.streaming, isFalse);
+      expect(st.pendingConfirm?.commandId, 'cfm_7');
+      expect(st.drawingCount, 3);
+      expect(st.phase, 'reconnecting');
+      expect(st.reconnectNotice, contains('1/5'));
+
+      // Reconnected phase clears reconnect notice.
+      events.add(const SkydivePhaseEvent(phase: 'streaming'));
+      await Future<void>.delayed(Duration.zero);
+      st = container.read(skydiveStateProvider);
+      expect(st.reconnectNotice, isNull);
+      expect(st.phase, 'streaming');
+
+      // Resolving confirm & clearing annotations forward to channel and update state.
+      expect(await ctrl.resolveConfirm(true), isTrue);
+      expect(fakeChannel.resolvedConfirms, [('cfm_7', true)]);
+      expect(container.read(skydiveStateProvider).pendingConfirm, isNull);
+
+      expect(await ctrl.clearAnnotations(), isTrue);
+      expect(fakeChannel.clearAnnotationsCount, 1);
+      expect(container.read(skydiveStateProvider).drawingCount, 0);
     });
   });
 }
@@ -878,6 +1013,9 @@ class _CountingStartSkydiveChannel extends SkydiveChannel {
   int startCount = 0;
   bool? lastVoiceEnabled;
   bool? lastVoicePlayback;
+  bool? lastDrawingEnabled;
+  bool? lastOverlayEnabled;
+  int? lastMaxDurationSec;
   final List<bool> micMuteCalls = [];
   final List<bool> speakerMuteCalls = [];
 
@@ -900,10 +1038,15 @@ class _CountingStartSkydiveChannel extends SkydiveChannel {
     bool uiContext = true,
     bool voiceEnabled = false,
     bool voicePlayback = true,
+    bool drawingEnabled = true,
+    bool overlayEnabled = true,
   }) async {
     startCount++;
     lastVoiceEnabled = voiceEnabled;
     lastVoicePlayback = voicePlayback;
+    lastDrawingEnabled = drawingEnabled;
+    lastOverlayEnabled = overlayEnabled;
+    lastMaxDurationSec = maxDurationSec;
     return const SkydiveStartResult(ok: true, sessionId: 'sd_once');
   }
 
@@ -924,6 +1067,8 @@ class _StreamSkydiveChannel extends SkydiveChannel {
   _StreamSkydiveChannel(this._stream);
 
   final Stream<SkydiveEvent> _stream;
+  final List<(String, bool)> resolvedConfirms = [];
+  int clearAnnotationsCount = 0;
 
   @override
   Stream<SkydiveEvent> get events => _stream;
@@ -933,5 +1078,19 @@ class _StreamSkydiveChannel extends SkydiveChannel {
     ready: true,
     privilegedMode: 'shizuku',
     privilegedReady: true,
+    overlayMode: 'accessibility',
+    overlayAvailable: true,
   );
+
+  @override
+  Future<bool> resolveConfirm({required String commandId, required bool approved}) async {
+    resolvedConfirms.add((commandId, approved));
+    return true;
+  }
+
+  @override
+  Future<bool> clearAnnotations() async {
+    clearAnnotationsCount++;
+    return true;
+  }
 }

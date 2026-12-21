@@ -55,6 +55,32 @@ class SkydiveActionLogEntry {
   final DateTime at;
 }
 
+class SkydiveMessage {
+  const SkydiveMessage({
+    required this.id,
+    required this.role,
+    required this.text,
+    required this.at,
+    this.streaming = false,
+  });
+
+  final String id;
+  final String role;
+  final String text;
+  final DateTime at;
+  final bool streaming;
+}
+
+class SkydivePendingConfirm {
+  const SkydivePendingConfirm({
+    required this.commandId,
+    required this.prompt,
+  });
+
+  final String commandId;
+  final String prompt;
+}
+
 class SkydiveState {
   static const _sentinel = Object();
 
@@ -71,6 +97,8 @@ class SkydiveState {
     this.reasoning = SkydiveReasoning.low,
     this.allowSettings = false,
     this.uiContext = true,
+    this.drawingEnabled = true,
+    this.overlayEnabled = true,
     this.voiceEnabled = false,
     this.voicePlayback = true,
     this.activeVoiceEnabled = false,
@@ -86,6 +114,10 @@ class SkydiveState {
     this.sessionId,
     this.telemetry = const SkydiveTelemetry(),
     this.actions = const [],
+    this.messages = const [],
+    this.pendingConfirm,
+    this.drawingCount = 0,
+    this.reconnectNotice,
     this.safetyAlert,
     this.lastError,
     this.lastStopReason,
@@ -104,6 +136,8 @@ class SkydiveState {
   final SkydiveReasoning reasoning;
   final bool allowSettings;
   final bool uiContext;
+  final bool drawingEnabled;
+  final bool overlayEnabled;
   final bool voiceEnabled;
   final bool voicePlayback;
   final bool activeVoiceEnabled;
@@ -121,6 +155,10 @@ class SkydiveState {
   final String? sessionId;
   final SkydiveTelemetry telemetry;
   final List<SkydiveActionLogEntry> actions;
+  final List<SkydiveMessage> messages;
+  final SkydivePendingConfirm? pendingConfirm;
+  final int drawingCount;
+  final String? reconnectNotice;
   final SkydiveSafetyEvent? safetyAlert;
   final String? lastError;
   final String? lastStopReason;
@@ -138,6 +176,8 @@ class SkydiveState {
     SkydiveReasoning? reasoning,
     bool? allowSettings,
     bool? uiContext,
+    bool? drawingEnabled,
+    bool? overlayEnabled,
     bool? voiceEnabled,
     bool? voicePlayback,
     bool? activeVoiceEnabled,
@@ -153,6 +193,10 @@ class SkydiveState {
     Object? sessionId = _sentinel,
     SkydiveTelemetry? telemetry,
     List<SkydiveActionLogEntry>? actions,
+    List<SkydiveMessage>? messages,
+    Object? pendingConfirm = _sentinel,
+    int? drawingCount,
+    Object? reconnectNotice = _sentinel,
     Object? safetyAlert = _sentinel,
     Object? lastError = _sentinel,
     Object? lastStopReason = _sentinel,
@@ -169,6 +213,8 @@ class SkydiveState {
     reasoning: reasoning ?? this.reasoning,
     allowSettings: allowSettings ?? this.allowSettings,
     uiContext: uiContext ?? this.uiContext,
+    drawingEnabled: drawingEnabled ?? this.drawingEnabled,
+    overlayEnabled: overlayEnabled ?? this.overlayEnabled,
     voiceEnabled: voiceEnabled ?? this.voiceEnabled,
     voicePlayback: voicePlayback ?? this.voicePlayback,
     activeVoiceEnabled: activeVoiceEnabled ?? this.activeVoiceEnabled,
@@ -184,6 +230,12 @@ class SkydiveState {
     sessionId: identical(sessionId, _sentinel) ? this.sessionId : sessionId as String?,
     telemetry: telemetry ?? this.telemetry,
     actions: actions ?? this.actions,
+    messages: messages ?? this.messages,
+    pendingConfirm: identical(pendingConfirm, _sentinel)
+        ? this.pendingConfirm
+        : pendingConfirm as SkydivePendingConfirm?,
+    drawingCount: drawingCount ?? this.drawingCount,
+    reconnectNotice: identical(reconnectNotice, _sentinel) ? this.reconnectNotice : reconnectNotice as String?,
     safetyAlert: identical(safetyAlert, _sentinel) ? this.safetyAlert : safetyAlert as SkydiveSafetyEvent?,
     lastError: identical(lastError, _sentinel) ? this.lastError : lastError as String?,
     lastStopReason: identical(lastStopReason, _sentinel) ? this.lastStopReason : lastStopReason as String?,
@@ -192,6 +244,7 @@ class SkydiveState {
 
 class SkydiveController extends Notifier<SkydiveState> {
   static const maxActionEntries = 80;
+  static const maxMessageEntries = 40;
 
   static const _prefUseExperimental = 'skydive_use_experimental_channel_v1';
   static const _prefCaptureMode = 'skydive_capture_mode_v1';
@@ -199,6 +252,8 @@ class SkydiveController extends Notifier<SkydiveState> {
   static const _prefReasoning = 'skydive_reasoning_v1';
   static const _prefAllowSettings = 'skydive_allow_settings_v1';
   static const _prefUiContext = 'skydive_ui_context_v1';
+  static const _prefDrawingEnabled = 'skydive_drawing_enabled_v1';
+  static const _prefOverlayEnabled = 'skydive_overlay_enabled_v1';
   static const _prefVoiceEnabled = 'skydive_voice_enabled_v1';
   static const _prefVoicePlayback = 'skydive_voice_playback_v1';
 
@@ -206,6 +261,7 @@ class SkydiveController extends Notifier<SkydiveState> {
   SkydiveCallbackServer? _callbackServer;
   Future<void>? _initialLoad;
   bool _startingSession = false;
+  int _messageSeq = 0;
 
   SkydiveAuthService get _auth => ref.read(skydiveAuthServiceProvider);
   SkydiveChannel get _channel => ref.read(skydiveChannelProvider);
@@ -237,6 +293,8 @@ class SkydiveController extends Notifier<SkydiveState> {
     var reasoning = SkydiveReasoning.low;
     var allowSettings = false;
     var uiContext = true;
+    var drawingEnabled = true;
+    var overlayEnabled = true;
     var voiceEnabled = false;
     var voicePlayback = true;
 
@@ -248,6 +306,8 @@ class SkydiveController extends Notifier<SkydiveState> {
       reasoning = SkydiveReasoning.parse(prefs.getString(_prefReasoning));
       allowSettings = prefs.getBool(_prefAllowSettings) ?? false;
       uiContext = prefs.getBool(_prefUiContext) ?? true;
+      drawingEnabled = prefs.getBool(_prefDrawingEnabled) ?? true;
+      overlayEnabled = prefs.getBool(_prefOverlayEnabled) ?? true;
       voiceEnabled = prefs.getBool(_prefVoiceEnabled) ?? false;
       voicePlayback = prefs.getBool(_prefVoicePlayback) ?? true;
     } on Object {
@@ -271,6 +331,8 @@ class SkydiveController extends Notifier<SkydiveState> {
       reasoning: reasoning,
       allowSettings: allowSettings,
       uiContext: uiContext,
+      drawingEnabled: drawingEnabled,
+      overlayEnabled: overlayEnabled,
       voiceEnabled: voiceEnabled,
       voicePlayback: voicePlayback,
       speakerMuted: !voicePlayback,
@@ -295,6 +357,7 @@ class SkydiveController extends Notifier<SkydiveState> {
       speakerMuted: keepStarting
           ? state.speakerMuted
           : (native.active ? native.speakerMuted : !state.voicePlayback),
+      drawingCount: keepStarting ? state.drawingCount : (native.active ? native.drawingCount : 0),
       micPermissionBlocked: native.micPermissionGranted ? false : state.micPermissionBlocked,
       voiceNotice: native.micPermissionGranted ? null : state.voiceNotice,
     );
@@ -318,6 +381,9 @@ class SkydiveController extends Notifier<SkydiveState> {
           sessionActive: active,
           activeVoiceEnabled: active ? state.activeVoiceEnabled : false,
           micMuted: active ? state.micMuted : false,
+          pendingConfirm: active ? state.pendingConfirm : null,
+          drawingCount: active ? state.drawingCount : 0,
+          reconnectNotice: (!active || phase == 'streaming') ? null : state.reconnectNotice,
           sessionId: sessionId ?? state.sessionId,
         );
       case SkydiveTelemetryEvent():
@@ -358,6 +424,60 @@ class SkydiveController extends Notifier<SkydiveState> {
           micMuted: micMuted,
           speakerMuted: speakerMuted,
         );
+      case SkydiveLabelEvent(:final text, :final streaming, :final labelId, :final timestampMs):
+        final trimmed = text.trim();
+        if (trimmed.isNotEmpty) {
+          final at = timestampMs != null ? DateTime.fromMillisecondsSinceEpoch(timestampMs) : DateTime.now();
+          final next = List<SkydiveMessage>.from(state.messages);
+          final targetId = labelId ?? 'lbl_${++_messageSeq}';
+          final existingIdx = labelId != null ? next.lastIndexWhere((m) => m.id == labelId) : -1;
+          if (existingIdx >= 0) {
+            next[existingIdx] = SkydiveMessage(
+              id: targetId,
+              role: 'assistant',
+              text: trimmed,
+              at: at,
+              streaming: streaming,
+            );
+          } else if (next.isNotEmpty && next.last.role == 'assistant' && next.last.streaming && labelId == null) {
+            next[next.length - 1] = SkydiveMessage(
+              id: next.last.id,
+              role: 'assistant',
+              text: trimmed,
+              at: at,
+              streaming: streaming,
+            );
+          } else {
+            next.add(
+              SkydiveMessage(
+                id: targetId,
+                role: 'assistant',
+                text: trimmed,
+                at: at,
+                streaming: streaming,
+              ),
+            );
+            if (next.length > maxMessageEntries) {
+              next.removeRange(0, next.length - maxMessageEntries);
+            }
+          }
+          state = state.copyWith(messages: List.unmodifiable(next));
+        }
+      case SkydiveConfirmRequestEvent(:final commandId, :final prompt):
+        state = state.copyWith(
+          pendingConfirm: SkydivePendingConfirm(commandId: commandId, prompt: prompt),
+        );
+      case SkydiveConfirmResolvedEvent(:final commandId):
+        if (state.pendingConfirm == null || commandId.isEmpty || state.pendingConfirm!.commandId == commandId) {
+          state = state.copyWith(pendingConfirm: null);
+        }
+      case SkydiveDrawingStateEvent(:final count):
+        state = state.copyWith(drawingCount: count < 0 ? 0 : count);
+      case SkydiveReconnectEvent(:final attempt, :final maxAttempts):
+        state = state.copyWith(
+          phase: 'reconnecting',
+          reconnectNotice: '网络波动，正在自动重连（$attempt/$maxAttempts）…',
+        );
       case SkydiveErrorEvent(:final code, :final message):
         state = state.copyWith(lastError: '$code: $message');
       case SkydiveStoppedEvent(:final reason, :final topPackage):
@@ -367,6 +487,9 @@ class SkydiveController extends Notifier<SkydiveState> {
           phase: 'stopped',
           micMuted: false,
           speakerMuted: !state.voicePlayback,
+          pendingConfirm: null,
+          drawingCount: 0,
+          reconnectNotice: null,
           lastStopReason: reason,
           telemetry: topPackage == null
               ? state.telemetry
@@ -536,6 +659,16 @@ class SkydiveController extends Notifier<SkydiveState> {
     await _savePref((prefs) => prefs.setBool(_prefUiContext, enabled));
   }
 
+  Future<void> setDrawingEnabled(bool enabled) async {
+    state = state.copyWith(drawingEnabled: enabled);
+    await _savePref((prefs) => prefs.setBool(_prefDrawingEnabled, enabled));
+  }
+
+  Future<void> setOverlayEnabled(bool enabled) async {
+    state = state.copyWith(overlayEnabled: enabled);
+    await _savePref((prefs) => prefs.setBool(_prefOverlayEnabled, enabled));
+  }
+
   Future<VoicePermission> setVoiceEnabled(bool enabled) async {
     if (state.sessionActive || _startingSession) {
       return VoicePermission.granted;
@@ -583,6 +716,9 @@ class SkydiveController extends Notifier<SkydiveState> {
           voiceEnabled: prev.voiceEnabled,
           micMuted: prev.micMuted,
           speakerMuted: prev.speakerMuted,
+          overlayMode: prev.overlayMode,
+          overlayAvailable: prev.overlayAvailable,
+          drawingCount: prev.drawingCount,
           error: prev.error,
         ),
       );
@@ -624,6 +760,28 @@ class SkydiveController extends Notifier<SkydiveState> {
     }
     return ok;
   }
+
+  Future<bool> clearAnnotations() async {
+    final ok = await _channel.clearAnnotations();
+    if (ok && ref.mounted) {
+      state = state.copyWith(drawingCount: 0);
+    }
+    return ok;
+  }
+
+  Future<bool> resolveConfirm(bool approved) async {
+    final pending = state.pendingConfirm;
+    if (pending == null) return false;
+    final ok = await _channel.resolveConfirm(commandId: pending.commandId, approved: approved);
+    if (ok && ref.mounted) {
+      state = state.copyWith(pendingConfirm: null);
+    }
+    return ok;
+  }
+
+  Future<bool> sendAudioClear() => _channel.sendAudioClear();
+
+  Future<bool> openOverlaySettings() => _channel.openOverlaySettings();
 
   Future<void> _savePref(Future<bool> Function(SharedPreferences prefs) write) async {
     try {
@@ -692,11 +850,26 @@ class SkydiveController extends Notifier<SkydiveState> {
         return false;
       }
       _subscribeEvents();
+      final effectiveMaxDurationSec = maxDurationSec ?? (once ? 180 : 0);
+      final initialMessages = trimmedPrompt.isNotEmpty
+          ? <SkydiveMessage>[
+              SkydiveMessage(
+                id: 'usr_${++_messageSeq}',
+                role: 'user',
+                text: trimmedPrompt,
+                at: DateTime.now(),
+              ),
+            ]
+          : const <SkydiveMessage>[];
       state = state.copyWith(
         credentials: creds,
         lastError: null,
         lastStopReason: null,
         safetyAlert: null,
+        pendingConfirm: null,
+        reconnectNotice: null,
+        drawingCount: 0,
+        messages: List.unmodifiable(initialMessages),
         phase: 'connecting',
         sessionActive: true,
         activeVoiceEnabled: voiceLive,
@@ -711,12 +884,14 @@ class SkydiveController extends Notifier<SkydiveState> {
         speed: state.speed,
         reasoning: state.reasoning,
         once: once,
-        maxDurationSec: maxDurationSec,
+        maxDurationSec: effectiveMaxDurationSec,
         initialPackage: initialPackage,
         allowSettings: state.allowSettings,
         uiContext: state.uiContext,
         voiceEnabled: voiceLive,
         voicePlayback: state.voicePlayback,
+        drawingEnabled: state.drawingEnabled,
+        overlayEnabled: state.overlayEnabled,
       );
       if (!ref.mounted) return res.ok;
       if (!res.ok) {
@@ -755,7 +930,23 @@ class SkydiveController extends Notifier<SkydiveState> {
   Future<bool> sendInstruction(String text) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return false;
-    return _channel.sendInstruction(trimmed);
+    final ok = await _channel.sendInstruction(trimmed);
+    if (ok && ref.mounted) {
+      final next = [
+        ...state.messages,
+        SkydiveMessage(
+          id: 'usr_${++_messageSeq}',
+          role: 'user',
+          text: trimmed,
+          at: DateTime.now(),
+        ),
+      ];
+      if (next.length > maxMessageEntries) {
+        next.removeRange(0, next.length - maxMessageEntries);
+      }
+      state = state.copyWith(messages: List.unmodifiable(next));
+    }
+    return ok;
   }
 
   Future<bool> handoffToMain() async {
@@ -775,6 +966,9 @@ class SkydiveController extends Notifier<SkydiveState> {
         phase: 'stopped',
         micMuted: false,
         speakerMuted: !state.voicePlayback,
+        pendingConfirm: null,
+        drawingCount: 0,
+        reconnectNotice: null,
         safetyAlert: null,
       );
     }
@@ -782,6 +976,13 @@ class SkydiveController extends Notifier<SkydiveState> {
   }
 
   void clearActionLog() {
-    state = state.copyWith(actions: const [], lastError: null, lastStopReason: null, safetyAlert: null);
+    state = state.copyWith(
+      actions: const [],
+      messages: const [],
+      lastError: null,
+      lastStopReason: null,
+      safetyAlert: null,
+      reconnectNotice: null,
+    );
   }
 }

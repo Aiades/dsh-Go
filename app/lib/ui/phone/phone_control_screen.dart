@@ -1251,7 +1251,7 @@ class _SkydiveEntryCard extends ConsumerWidget {
         ListPageRow(
           key: const ValueKey('phone-skydive-entry'),
           icon: showVoiceIcon ? AppIcons.voice : AppIcons.running,
-          title: 'Skydive 实时视觉渠道（实验性）',
+          title: 'Skydive 实时视觉渠道',
           subtitle: subtitle,
           trailing: StatusChip(tone: chipTone, label: chipLabel),
           chevron: true,

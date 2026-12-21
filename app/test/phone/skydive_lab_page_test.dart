@@ -70,26 +70,33 @@ class _LabFakeVoiceBridge implements VoiceBridge {
 }
 
 class _LabFakeChannel extends SkydiveChannel {
-  _LabFakeChannel(this._events);
+  _LabFakeChannel(this._events, {this.overlayAvailable = true});
 
   final Stream<SkydiveEvent> _events;
+  final bool overlayAvailable;
   final List<Map<String, Object?>> starts = [];
   final List<bool> micMutes = [];
   final List<bool> speakerMutes = [];
+  final List<(String, bool)> resolvedConfirms = [];
+  int clearAnnotationsCalls = 0;
+  int audioClearCalls = 0;
+  int openOverlaySettingsCalls = 0;
   int stopCalls = 0;
 
   @override
   Stream<SkydiveEvent> get events => _events;
 
   @override
-  Future<SkydiveNativeStatus> status() async => const SkydiveNativeStatus(
+  Future<SkydiveNativeStatus> status() async => SkydiveNativeStatus(
     ready: true,
     privilegedMode: 'shizuku',
     privilegedReady: true,
-    a11yConnected: true,
+    a11yConnected: overlayAvailable,
     recommendedStreamWidth: 480,
     recommendedStreamHeight: 1056,
     micPermissionGranted: true,
+    overlayMode: overlayAvailable ? 'accessibility' : 'none',
+    overlayAvailable: overlayAvailable,
   );
 
   @override
@@ -108,14 +115,19 @@ class _LabFakeChannel extends SkydiveChannel {
     bool uiContext = true,
     bool voiceEnabled = false,
     bool voicePlayback = true,
+    bool drawingEnabled = true,
+    bool overlayEnabled = true,
   }) async {
     starts.add({
       'prompt': prompt,
       'captureMode': captureMode.wire,
       'speed': speed.wire,
       'reasoning': reasoning.wire,
+      'maxDurationSec': maxDurationSec,
       'voiceEnabled': voiceEnabled,
       'voicePlayback': voicePlayback,
+      'drawingEnabled': drawingEnabled,
+      'overlayEnabled': overlayEnabled,
     });
     return const SkydiveStartResult(ok: true, sessionId: 'sd_lab_1');
   }
@@ -129,6 +141,30 @@ class _LabFakeChannel extends SkydiveChannel {
   @override
   Future<bool> setSpeakerMuted(bool muted) async {
     speakerMutes.add(muted);
+    return true;
+  }
+
+  @override
+  Future<bool> clearAnnotations() async {
+    clearAnnotationsCalls++;
+    return true;
+  }
+
+  @override
+  Future<bool> resolveConfirm({required String commandId, required bool approved}) async {
+    resolvedConfirms.add((commandId, approved));
+    return true;
+  }
+
+  @override
+  Future<bool> sendAudioClear() async {
+    audioClearCalls++;
+    return true;
+  }
+
+  @override
+  Future<bool> openOverlaySettings() async {
+    openOverlaySettingsCalls++;
     return true;
   }
 
@@ -332,5 +368,72 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('full interactive controls: overlay prompt, live messages, confirm card, clear annotations, audio clear', (
+    tester,
+  ) async {
+    final events = StreamController<SkydiveEvent>.broadcast();
+    addTearDown(events.close);
+    final channel = _LabFakeChannel(events.stream, overlayAvailable: false);
+    final voice = _LabFakeVoiceBridge(VoicePermission.granted);
+
+    await _pumpLab(
+      tester,
+      channel: channel,
+      voice: voice,
+      creds: const SkydiveCredentials(
+        accessToken: 'tok_full',
+        accountId: 'acct_full',
+        email: 'full@example.com',
+        planType: 'pro',
+        expiresAt: 9999999999,
+      ),
+    );
+
+    // Drawing & overlay switches default to true; missing overlay permission shows 去开启 prompt.
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-drawing-switch'))).value, isTrue);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('skydive-overlay-switch'))).value, isTrue);
+    expect(find.byKey(const ValueKey('skydive-overlay-permission-note')), findsOneWidget);
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(channel.openOverlaySettingsCalls, 1);
+
+    // Enable voice and start interactive session (passes maxDurationSec: 0).
+    await tester.tap(find.byKey(const ValueKey('skydive-voice-switch')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('skydive-start-button')));
+    await settlePhone(tester);
+    expect(channel.starts.single['maxDurationSec'], 0);
+    expect(channel.starts.single['drawingEnabled'], isTrue);
+    expect(channel.starts.single['overlayEnabled'], isTrue);
+
+    // Emit streaming label, confirmation request, drawing count, and reconnect notice.
+    events.add(const SkydiveLabelEvent(text: '我已找到设置开关', streaming: true, labelId: 'lbl_1'));
+    events.add(const SkydiveConfirmRequestEvent(commandId: 'cfm_42', prompt: '确认打开蓝牙吗？'));
+    events.add(const SkydiveDrawingStateEvent(count: 3));
+    events.add(const SkydiveReconnectEvent(attempt: 1, maxAttempts: 5, reason: 'webrtc_failed'));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('skydive-messages-box')), findsOneWidget);
+    expect(find.text('我已找到设置开关'), findsOneWidget);
+    expect(find.byKey(const ValueKey('skydive-confirm-card')), findsOneWidget);
+    expect(find.text('确认打开蓝牙吗？'), findsOneWidget);
+    expect(find.text('清除标记 (3)'), findsOneWidget);
+    expect(find.text('打断播报'), findsOneWidget);
+    expect(find.text('重连中'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('skydive-confirm-allow')));
+    await tester.pumpAndSettle();
+    expect(channel.resolvedConfirms, [('cfm_42', true)]);
+    expect(find.byKey(const ValueKey('skydive-confirm-card')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('skydive-clear-annotations-button')));
+    await tester.pumpAndSettle();
+    expect(channel.clearAnnotationsCalls, 1);
+
+    await tester.tap(find.byKey(const ValueKey('skydive-audio-clear-button')));
+    await tester.pumpAndSettle();
+    expect(channel.audioClearCalls, 1);
   });
 }
