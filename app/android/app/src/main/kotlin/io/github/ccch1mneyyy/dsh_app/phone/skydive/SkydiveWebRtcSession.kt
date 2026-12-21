@@ -1,0 +1,600 @@
+package io.github.ccch1mneyyy.dsh_app.phone.skydive
+
+import android.content.Context
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.BuiltinAudioDecoderFactoryFactory
+import org.webrtc.BuiltinAudioEncoderFactoryFactory
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoCodecInfo
+import org.webrtc.VideoDecoder
+import org.webrtc.VideoDecoderFactory
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+typealias FrameStats = SkydiveWebRtcSession.FrameStats
+typealias Listener = SkydiveWebRtcSession.Listener
+
+/**
+ * Self-contained Skydive WebRTC session:
+ * - Isolated PeerConnectionFactory (never shares flutter_webrtc's mFactory)
+ * - Strict m=audio (Opus silence, zero mic/focus/BT) -> m=video (passthrough H.264) -> m=application (skydive_v1)
+ * - 200ms static IDR keepalive and post-action force refresh
+ */
+class SkydiveWebRtcSession(
+    private val appContext: Context,
+    private val listener: Listener,
+) {
+    data class FrameStats(
+        val framesSubmitted: Long,
+        val keyFramesSubmitted: Long,
+        val width: Int,
+        val height: Int,
+        val recentFps: Double,
+    )
+
+    interface Listener {
+        fun onConnectionState(state: String)
+        fun onDataChannelOpen()
+        fun onDataChannelMessage(text: String)
+        fun onDataChannelClosed()
+        fun onKeyFrameRequested()
+        fun onError(code: String, message: String)
+    }
+
+    private val closed = AtomicBoolean(false)
+    private val connected = AtomicBoolean(false)
+    private val dcOpenNotified = AtomicBoolean(false)
+    private val dcClosedNotified = AtomicBoolean(false)
+    private val emitLock = Any()
+
+    private val packer = H264AnnexBPacker()
+    private val latestFrame = AtomicReference<PackedFrame?>(null)
+    private val lastEmitElapsedNs = AtomicLong(0L)
+    private val lastTimestampNs = AtomicLong(0L)
+    private val framesSubmitted = AtomicLong(0L)
+    private val keyFramesSubmitted = AtomicLong(0L)
+    private val lastWidth = AtomicInteger(0)
+    private val lastHeight = AtomicInteger(0)
+
+    private val fpsLock = Any()
+    private val recentFrameTimesNs = ArrayDeque<Long>()
+
+    @Volatile
+    private var iceGatheringLatch = CountDownLatch(1)
+
+    @Volatile
+    private var audioDeviceModule: JavaAudioDeviceModule? = null
+
+    @Volatile
+    private var encoderFactory: PassthroughH264EncoderFactory? = null
+
+    @Volatile
+    private var factory: PeerConnectionFactory? = null
+
+    @Volatile
+    private var peerConnection: PeerConnection? = null
+
+    @Volatile
+    private var audioSource: AudioSource? = null
+
+    @Volatile
+    private var audioTrack: AudioTrack? = null
+
+    @Volatile
+    private var videoSource: VideoSource? = null
+
+    @Volatile
+    private var videoTrack: VideoTrack? = null
+
+    @Volatile
+    private var dataChannel: DataChannel? = null
+
+    @Volatile
+    private var keepaliveExecutor: ScheduledExecutorService? = null
+
+    fun createGatheredOfferSdp(iceGatherTimeoutMs: Long = 5_000L): String {
+        check(!closed.get()) { "SkydiveWebRtcSession is closed" }
+        check(peerConnection == null) { "Offer has already been created for this session" }
+
+        try {
+            SilentAudioDeviceFactory.ensureWebRtcInitialized(appContext)
+            val adm = SilentAudioDeviceFactory.createSilentAudioDeviceModule(appContext)
+            val encFactory = PassthroughH264EncoderFactory {
+                if (!closed.get()) {
+                    listener.onKeyFrameRequested()
+                }
+            }
+            val pcf = PeerConnectionFactory.builder()
+                .setAudioDeviceModule(adm)
+                .setAudioEncoderFactoryFactory(BuiltinAudioEncoderFactoryFactory())
+                .setAudioDecoderFactoryFactory(BuiltinAudioDecoderFactoryFactory())
+                .setVideoEncoderFactory(encFactory)
+                .setVideoDecoderFactory(EmptyVideoDecoderFactory)
+                .createPeerConnectionFactory()
+
+            audioDeviceModule = adm
+            encoderFactory = encFactory
+            factory = pcf
+
+            val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                enableCpuOveruseDetection = false
+            }
+            val pc = pcf.createPeerConnection(rtcConfig, pcObserver)
+                ?: throw IllegalStateException("PeerConnectionFactory.createPeerConnection returned null")
+            peerConnection = pc
+            // Keep remote audio silently drained inside native WebRTC without opening AudioTrack.
+            pc.setAudioPlayout(false)
+
+            // Strict media section order: 1. m=audio, 2. m=video, 3. m=application.
+            val aSource = pcf.createAudioSource(MediaConstraints())
+            val aTrack = pcf.createAudioTrack(AUDIO_TRACK_ID, aSource)
+            audioSource = aSource
+            audioTrack = aTrack
+            val audioTx = pc.addTransceiver(
+                aTrack,
+                RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
+                    listOf(STREAM_ID),
+                ),
+            )
+            val audioCaps = pcf.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO)
+            val opusCodecs = audioCaps?.codecs?.filter {
+                it.mimeType.equals("audio/opus", ignoreCase = true) ||
+                    it.name.equals("opus", ignoreCase = true)
+            }.orEmpty()
+            if (opusCodecs.isNotEmpty()) {
+                audioTx?.setCodecPreferences(opusCodecs)
+            }
+
+            val vSource = pcf.createVideoSource(/* isScreencast = */ true)
+            val vTrack = pcf.createVideoTrack(VIDEO_TRACK_ID, vSource)
+            videoSource = vSource
+            videoTrack = vTrack
+            pc.addTransceiver(
+                vTrack,
+                RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
+                    listOf(STREAM_ID),
+                ),
+            )
+
+            val dcInit = DataChannel.Init().apply { ordered = true }
+            val dc = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
+                ?: throw IllegalStateException("createDataChannel returned null")
+            dc.registerObserver(dcObserver)
+            dataChannel = dc
+
+            val offer = awaitCreateOffer(pc)
+            iceGatheringLatch = CountDownLatch(1)
+            awaitSetLocalDescription(pc, offer)
+
+            if (pc.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
+                iceGatheringLatch.await(iceGatherTimeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
+            }
+
+            val rawOffer = pc.localDescription?.description ?: offer.description
+            return filterLinkLocalCandidates(rawOffer)
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
+    }
+
+    fun applyAnswerSdp(answerSdp: String) {
+        check(!closed.get()) { "SkydiveWebRtcSession is closed" }
+        val pc = peerConnection ?: throw IllegalStateException("createGatheredOfferSdp must be called first")
+        if (!SkydiveHandshakeClient.hasValidH264VideoAnswer(answerSdp)) {
+            throw IllegalArgumentException("Answer SDP lacks active m=video section with H264/90000")
+        }
+        awaitSetRemoteDescription(pc, SessionDescription(SessionDescription.Type.ANSWER, answerSdp))
+    }
+
+    fun submitH264Frame(annexB: ByteArray, isKeyFrame: Boolean, width: Int, height: Int, ptsUs: Long) {
+        if (closed.get()) return
+        val packed = packer.processFrame(annexB, isKeyFrame, width, height) ?: return
+        latestFrame.set(packed)
+        lastWidth.set(packed.width)
+        lastHeight.set(packed.height)
+
+        if (!connected.get()) return
+        emitPackedFrame(packed)
+    }
+
+    fun forceRefreshLatestFrame() {
+        if (closed.get() || !connected.get()) return
+        val frame = latestFrame.get() ?: packer.lastIdrFrame() ?: return
+        emitPackedFrame(frame)
+    }
+
+    fun sendDataChannelText(json: String): Boolean {
+        if (closed.get()) return false
+        val dc = dataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
+    fun bufferedAmount(): Long {
+        if (closed.get()) return 0L
+        val dc = dataChannel ?: return 0L
+        return try {
+            dc.bufferedAmount()
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun collectRttMs(timeoutMs: Long = 1_000L): Double? {
+        if (closed.get()) return null
+        val pc = peerConnection ?: return null
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<Double?>(null)
+        try {
+            pc.getStats { report ->
+                try {
+                    var rttSec: Double? = null
+                    for (stats in report.statsMap.values) {
+                        if (stats.type == "candidate-pair") {
+                            val curRtt = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
+                            if (curRtt != null && curRtt.isFinite() && curRtt >= 0.0) {
+                                val state = stats.members["state"] as? String
+                                val nominated = stats.members["nominated"] as? Boolean ?: false
+                                if (state == "succeeded" || nominated) {
+                                    rttSec = curRtt
+                                    break
+                                }
+                                if (rttSec == null) rttSec = curRtt
+                            }
+                        }
+                    }
+                    result.set(rttSec?.times(1000.0))
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            return null
+        }
+        return result.get()
+    }
+
+    fun frameStats(): FrameStats {
+        val now = System.nanoTime()
+        val fps = synchronized(fpsLock) {
+            pruneFpsWindow(now)
+            recentFrameTimesNs.size.toDouble()
+        }
+        return FrameStats(
+            framesSubmitted = framesSubmitted.get(),
+            keyFramesSubmitted = keyFramesSubmitted.get(),
+            width = lastWidth.get(),
+            height = lastHeight.get(),
+            recentFps = fps,
+        )
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        connected.set(false)
+        iceGatheringLatch.countDown()
+        stopKeepalive()
+
+        synchronized(emitLock) {
+            dataChannel?.let { dc ->
+                runCatching { dc.unregisterObserver() }
+                runCatching { dc.close() }
+                runCatching { dc.dispose() }
+            }
+            dataChannel = null
+
+            peerConnection?.let { pc ->
+                runCatching { pc.close() }
+                runCatching { pc.dispose() }
+            }
+            peerConnection = null
+
+            videoTrack?.let { runCatching { it.dispose() } }
+            videoTrack = null
+
+            videoSource?.let { runCatching { it.dispose() } }
+            videoSource = null
+
+            audioTrack?.let { runCatching { it.dispose() } }
+            audioTrack = null
+
+            audioSource?.let { runCatching { it.dispose() } }
+            audioSource = null
+
+            encoderFactory?.let { runCatching { it.releaseResources() } }
+            encoderFactory = null
+
+            audioDeviceModule?.let { runCatching { it.release() } }
+            audioDeviceModule = null
+
+            factory?.let { runCatching { it.dispose() } }
+            factory = null
+
+            latestFrame.set(null)
+            packer.reset()
+        }
+    }
+
+    private fun emitPackedFrame(packed: PackedFrame) {
+        synchronized(emitLock) {
+            if (closed.get() || !connected.get()) return
+            val observer = videoSource?.capturerObserver ?: return
+            val encFactory = encoderFactory ?: return
+            val tsNs = nextMonotonicTimestampNs()
+            encFactory.enqueueAndTrigger(packed, tsNs, observer)
+            val now = System.nanoTime()
+            lastEmitElapsedNs.set(now)
+            framesSubmitted.incrementAndGet()
+            if (packed.isKeyFrame) {
+                keyFramesSubmitted.incrementAndGet()
+            }
+            lastWidth.set(packed.width)
+            lastHeight.set(packed.height)
+            synchronized(fpsLock) {
+                recentFrameTimesNs.addLast(now)
+                pruneFpsWindow(now)
+            }
+        }
+    }
+
+    private fun nextMonotonicTimestampNs(): Long {
+        while (true) {
+            val prev = lastTimestampNs.get()
+            val candidate = maxOf(System.nanoTime(), prev + 1_000_000L)
+            if (lastTimestampNs.compareAndSet(prev, candidate)) return candidate
+        }
+    }
+
+    private fun pruneFpsWindow(nowNs: Long) {
+        val cutoff = nowNs - FPS_WINDOW_NS
+        while (recentFrameTimesNs.isNotEmpty() && recentFrameTimesNs.first() < cutoff) {
+            recentFrameTimesNs.removeFirst()
+        }
+    }
+
+    private fun onTransportConnected() {
+        if (closed.get()) return
+        val becameConnected = connected.compareAndSet(false, true)
+        if (!becameConnected) return
+        startKeepalive()
+        // Trigger VideoStreamEncoder.initEncode with a full SPS+PPS+IDR frame as soon as connected.
+        val initial = packer.lastIdrFrame() ?: latestFrame.get()
+        if (initial != null) {
+            emitPackedFrame(initial)
+        }
+    }
+
+    private fun startKeepalive() {
+        synchronized(emitLock) {
+            if (closed.get() || keepaliveExecutor != null) return
+            val exec = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "skydive-idr-keepalive").apply { isDaemon = true }
+            }
+            keepaliveExecutor = exec
+            exec.scheduleAtFixedRate(
+                {
+                    if (closed.get() || !connected.get()) return@scheduleAtFixedRate
+                    val lastEmit = lastEmitElapsedNs.get()
+                    val now = System.nanoTime()
+                    if (lastEmit == 0L || now - lastEmit >= KEEPALIVE_INTERVAL_NS) {
+                        val frame = packer.lastIdrFrame() ?: latestFrame.get()
+                        if (frame != null) {
+                            runCatching { emitPackedFrame(frame) }
+                        }
+                    }
+                },
+                KEEPALIVE_POLL_MS,
+                KEEPALIVE_POLL_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun stopKeepalive() {
+        val exec = keepaliveExecutor
+        keepaliveExecutor = null
+        exec?.shutdownNow()
+    }
+
+    private fun awaitCreateOffer(pc: PeerConnection): SessionDescription {
+        val latch = CountDownLatch(1)
+        val descRef = AtomicReference<SessionDescription?>(null)
+        val errRef = AtomicReference<String?>(null)
+        pc.createOffer(
+            object : SdpObserver {
+                override fun onCreateSuccess(sdp: SessionDescription) {
+                    descRef.set(sdp)
+                    latch.countDown()
+                }
+
+                override fun onCreateFailure(error: String?) {
+                    errRef.set(error ?: "createOffer failed")
+                    latch.countDown()
+                }
+
+                override fun onSetSuccess() = Unit
+                override fun onSetFailure(error: String?) = Unit
+            },
+            MediaConstraints(),
+        )
+        if (!latch.await(SDP_OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            throw IllegalStateException("createOffer timed out")
+        }
+        errRef.get()?.let { throw IllegalStateException("createOffer failed: $it") }
+        return descRef.get() ?: throw IllegalStateException("createOffer returned null SDP")
+    }
+
+    private fun awaitSetLocalDescription(pc: PeerConnection, sdp: SessionDescription) {
+        val latch = CountDownLatch(1)
+        val errRef = AtomicReference<String?>(null)
+        pc.setLocalDescription(
+            object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription?) = Unit
+                override fun onCreateFailure(error: String?) = Unit
+                override fun onSetSuccess() = latch.countDown()
+                override fun onSetFailure(error: String?) {
+                    errRef.set(error ?: "setLocalDescription failed")
+                    latch.countDown()
+                }
+            },
+            sdp,
+        )
+        if (!latch.await(SDP_OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            throw IllegalStateException("setLocalDescription timed out")
+        }
+        errRef.get()?.let { throw IllegalStateException("setLocalDescription failed: $it") }
+    }
+
+    private fun awaitSetRemoteDescription(pc: PeerConnection, sdp: SessionDescription) {
+        val latch = CountDownLatch(1)
+        val errRef = AtomicReference<String?>(null)
+        pc.setRemoteDescription(
+            object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription?) = Unit
+                override fun onCreateFailure(error: String?) = Unit
+                override fun onSetSuccess() = latch.countDown()
+                override fun onSetFailure(error: String?) {
+                    errRef.set(error ?: "setRemoteDescription failed")
+                    latch.countDown()
+                }
+            },
+            sdp,
+        )
+        if (!latch.await(SDP_OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            throw IllegalStateException("setRemoteDescription timed out")
+        }
+        errRef.get()?.let { throw IllegalStateException("setRemoteDescription failed: $it") }
+    }
+
+    private val pcObserver = object : PeerConnection.Observer {
+        override fun onSignalingChange(newState: PeerConnection.SignalingState?) = Unit
+        override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) = Unit
+        override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
+        override fun onIceCandidate(candidate: IceCandidate?) = Unit
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
+        override fun onAddStream(stream: MediaStream?) = Unit
+        override fun onRemoveStream(stream: MediaStream?) = Unit
+        override fun onDataChannel(dc: DataChannel?) = Unit
+        override fun onRenegotiationNeeded() = Unit
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) = Unit
+
+        override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {
+            if (newState == PeerConnection.IceGatheringState.COMPLETE) {
+                iceGatheringLatch.countDown()
+            }
+        }
+
+        override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
+            if (newState == null || closed.get()) return
+            when (newState) {
+                PeerConnection.PeerConnectionState.CONNECTED -> onTransportConnected()
+                PeerConnection.PeerConnectionState.DISCONNECTED,
+                PeerConnection.PeerConnectionState.FAILED,
+                PeerConnection.PeerConnectionState.CLOSED,
+                -> {
+                    connected.set(false)
+                    stopKeepalive()
+                }
+                else -> Unit
+            }
+            listener.onConnectionState(newState.name.lowercase(Locale.ROOT))
+            if (newState == PeerConnection.PeerConnectionState.FAILED) {
+                listener.onError("webrtc_failed", "PeerConnection entered failed state")
+            }
+        }
+    }
+
+    private val dcObserver = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) = Unit
+
+        override fun onStateChange() {
+            if (closed.get()) return
+            val state = dataChannel?.state() ?: return
+            when (state) {
+                DataChannel.State.OPEN -> {
+                    onTransportConnected()
+                    if (dcOpenNotified.compareAndSet(false, true)) {
+                        listener.onDataChannelOpen()
+                    }
+                }
+                DataChannel.State.CLOSED -> {
+                    if (dcClosedNotified.compareAndSet(false, true)) {
+                        listener.onDataChannelClosed()
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            if (closed.get()) return
+            val data = buffer.data
+            val bytes = ByteArray(data.remaining())
+            data.get(bytes)
+            listener.onDataChannelMessage(String(bytes, Charsets.UTF_8))
+        }
+    }
+
+    private object EmptyVideoDecoderFactory : VideoDecoderFactory {
+        override fun createDecoder(info: VideoCodecInfo): VideoDecoder? = null
+        override fun getSupportedCodecs(): Array<VideoCodecInfo> = emptyArray()
+    }
+
+    internal companion object {
+        private const val AUDIO_TRACK_ID = "audio0"
+        private const val VIDEO_TRACK_ID = "video0"
+        private const val STREAM_ID = "stream0"
+        private const val DATA_CHANNEL_LABEL = "skydive_v1"
+        private const val SDP_OP_TIMEOUT_MS = 10_000L
+        private const val KEEPALIVE_INTERVAL_NS = 200_000_000L
+        private const val KEEPALIVE_POLL_MS = 50L
+        private const val FPS_WINDOW_NS = 1_000_000_000L
+        private val LINK_LOCAL_IPV6_REGEX = Regex("(?i)(?:^|\\s)fe[89ab][0-9a-f]:")
+
+        internal fun filterLinkLocalCandidates(sdp: String): String {
+            val filtered = sdp.lineSequence()
+                .map { it.trimEnd('\r') }
+                .filter { line ->
+                    !(line.startsWith("a=candidate:", ignoreCase = true) &&
+                        LINK_LOCAL_IPV6_REGEX.containsMatchIn(line))
+                }
+                .toList()
+            val trimmed = if (filtered.isNotEmpty() && filtered.last().isEmpty()) {
+                filtered.dropLast(1)
+            } else {
+                filtered
+            }
+            return trimmed.joinToString("\r\n", postfix = "\r\n")
+        }
+    }
+}
