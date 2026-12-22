@@ -153,6 +153,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
   final _menuCommands = StreamController<DesktopCommand>.broadcast();
   bool _pairPending = false;
   bool _updateCheckPending = false;
+  DesktopCommand? _pendingCommand;
   bool _trayReady = false;
   bool _nativeWindowsTray = false;
   bool _softwareRender = false;
@@ -229,6 +230,13 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
 
   /// A command from a Mac's menu bar. The window is already in front.
   Stream<DesktopCommand> get onMenuCommand => _menuCommands.stream;
+
+  /// The last one asked for before anyone listened, once.
+  DesktopCommand? consumeMenuCommand() {
+    final pending = _pendingCommand;
+    _pendingCommand = null;
+    return pending;
+  }
 
   /// Sets the window up and shows it where it was. Call once, before `runApp`.
   Future<void> init({bool startMinimized = false}) async {
@@ -333,6 +341,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
     if (command == DesktopCommand.checkUpdate) {
       _handleTrayAction('check_update');
     } else if (command != null) {
+      _pendingCommand = _menuCommands.hasListener ? null : command;
       await bringForward();
       _menuCommands.add(command);
     }
@@ -766,6 +775,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
     _prefs = null;
     _pairPending = false;
     _updateCheckPending = false;
+    _pendingCommand = null;
     _trayReady = false;
     _nativeWindowsTray = false;
     _softwareRender = false;
@@ -804,6 +814,7 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
     // The maximised rectangle would come back as the restored size.
     if (maximized || await windowManager.isMinimized()) return;
     final r = await windowManager.getBounds();
+    if (isFullScreen.value) return;
     await prefs.setStringList(_boundsKey, [r.left, r.top, r.width, r.height].map((e) => e.toString()).toList());
   }
 

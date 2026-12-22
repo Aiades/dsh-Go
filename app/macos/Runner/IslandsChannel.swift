@@ -63,6 +63,7 @@ final class IslandsChannel {
     view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
   }
 
+  /// The whole page: WebKit on macOS has no zoom for text alone that an app may set.
   private static func setZoom(_ view: WKWebView, _ percent: Int?) {
     guard let percent else { return }
     view.pageZoom = CGFloat(min(max(percent, 50), 300)) / 100

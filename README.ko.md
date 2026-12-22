@@ -143,7 +143,7 @@ bash tooling/build-apk.sh -f arm64 --no-companion
 - **iOS** (macOS + Xcode): `tooling/ios/prepare-engine.sh` 실행 후 `app/`에서 빌드([app/ios/README.md](app/ios/README.md)).
 - **HarmonyOS**: [app/ohos/README.md](app/ohos/README.md) 및 [첫 기기 가이드](docs/design/harmonyos/first-device.md) 참고.
 - **Windows 데스크톱**: `tooling/build-desktop.ps1` 및 [docs/design/desktop.md](docs/design/desktop.md) 참고.
-- **macOS 데스크톱**: Xcode를 설치한 뒤 `tooling/build-desktop-macos.sh --out dist`를 실행하면 칩마다 `.dmg`가 하나씩 만들어집니다([docs/design/desktop.md](docs/design/desktop.md) 참고).
+- **macOS 데스크톱**: Flutter 3.47.7과 Xcode를 설치한 뒤 `tooling/build-desktop-macos.sh --out dist`를 실행하면 칩마다 `.dmg`가 하나씩 만들어집니다([docs/design/desktop.md](docs/design/desktop.md) 참고).
 - **Linux 데스크톱 (x64)**: [CONTRIBUTING.en.md](CONTRIBUTING.en.md)의 GTK3 빌드 의존성을 설치한 뒤 `tooling/build-desktop-linux.sh --out dist`를 실행해 `dsh-go-linux-x64-*.AppImage`를 바로 실행합니다(또는 `.tar.gz`를 풀어 `./dsh_go` 실행, 자세한 내용은 [docs/design/desktop.md](docs/design/desktop.md) 참고).
 
 </details>

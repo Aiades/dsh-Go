@@ -56,6 +56,7 @@ void main() {
       DesktopWindow.instance.debugReset();
       DesktopWindow.instance.debugIsWindows = false;
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       DesktopWindow.instance.debugLinuxTrayHostAvailable = () async => true;
       DesktopWindow.instance.debugQuitGrace = Duration.zero;
       trayCalls = [];
@@ -146,6 +147,7 @@ void main() {
       DesktopWindow.instance.debugReset();
       DesktopWindow.instance.debugIsWindows = false;
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       DesktopWindow.instance.debugEnvironment = {'XDG_CONFIG_HOME': tempDir.path};
       DesktopWindow.instance.debugResolvedExecutable = '/opt/dsh-go/dsh_go';
     });
@@ -269,6 +271,7 @@ void main() {
           executablePath: '/tmp/.mount_dsh_goXYZ/usr/bin/dsh_go',
           environment: const {'DSH_BUNDLED_NODE': staged},
           isWindows: false,
+          isMacOS: false,
           fileExists: (p) => p == staged || p == inMount,
         ),
         staged,
@@ -278,6 +281,7 @@ void main() {
           executablePath: '/tmp/.mount_dsh_goXYZ/usr/bin/dsh_go',
           environment: const {'DSH_BUNDLED_NODE': '/missing/node'},
           isWindows: false,
+          isMacOS: false,
           fileExists: (p) => p == inMount,
         ),
         inMount,
@@ -287,6 +291,7 @@ void main() {
           executablePath: '/opt/dsh-go/dsh_go',
           environment: const {},
           isWindows: false,
+          isMacOS: false,
           fileExists: (_) => false,
         ),
         isNull,
@@ -317,6 +322,7 @@ void main() {
     test('unsupported non-Windows/non-Linux platforms do not pretend setAutoStart succeeded', () async {
       DesktopWindow.instance.debugIsWindows = false;
       DesktopWindow.instance.debugIsLinux = false;
+      DesktopWindow.instance.debugIsMacOS = false;
       expect(await DesktopWindow.instance.setAutoStart(true), isFalse);
       expect(DesktopWindow.instance.autoStart.value, isFalse);
     });
@@ -551,6 +557,7 @@ void main() {
 
     test('calls setBrightness on Linux, deduplicates unchanged values, and resets on debugReset', () async {
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
 
       await DesktopWindow.instance.syncBrightness(Brightness.dark);
       await DesktopWindow.instance.syncBrightness(Brightness.dark);
@@ -566,16 +573,19 @@ void main() {
       // Reset clears the cached brightness so the next sync sends again.
       DesktopWindow.instance.debugReset();
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       await DesktopWindow.instance.syncBrightness(Brightness.light);
       expect(wmCalls, hasLength(3));
     });
 
     test('does nothing off Linux and swallows channel errors without throwing', () async {
       DesktopWindow.instance.debugIsLinux = false;
+      DesktopWindow.instance.debugIsMacOS = false;
       await DesktopWindow.instance.syncBrightness(Brightness.dark);
       expect(wmCalls, isEmpty);
 
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       messenger.setMockMethodCallHandler(wmChannel, (call) async {
         wmCalls.add(call);
         throw MissingPluginException('No implementation found for setBrightness');
@@ -616,6 +626,7 @@ void main() {
     ) async {
       useDesktop(tester, const Size(1180, 760));
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       final window = _FakeWindowControls();
       final themeMode = ValueNotifier<ThemeMode>(ThemeMode.light);
       addTearDown(window.maximized.dispose);
@@ -728,6 +739,7 @@ void main() {
     testWidgets('omits Linux resize area, hairline, and brightness sync off Linux or off desktop', (tester) async {
       useDesktop(tester, const Size(1180, 760));
       DesktopWindow.instance.debugIsLinux = false;
+      DesktopWindow.instance.debugIsMacOS = false;
 
       Widget buildFrame() => ProviderScope(
         overrides: desktopOverrides(),
@@ -750,6 +762,7 @@ void main() {
 
       // Even if debugIsLinux is true, phone tests (debugDesktop = false) draw no Linux chrome or sync.
       DesktopWindow.instance.debugIsLinux = true;
+      DesktopWindow.instance.debugIsMacOS = false;
       debugDesktop = false;
       await tester.pumpWidget(buildFrame());
       await tester.pump();

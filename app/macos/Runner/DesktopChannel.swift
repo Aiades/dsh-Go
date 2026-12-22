@@ -74,7 +74,7 @@ final class DesktopChannel {
     let item = SMAppService.mainApp
     do {
       if on {
-        if item.status != .enabled { try item.register() }
+        if item.status != .enabled && item.status != .requiresApproval { try item.register() }
         if item.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         return item.status == .enabled
       }

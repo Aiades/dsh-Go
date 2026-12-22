@@ -126,11 +126,17 @@ void main() {
       await fromRunner('onMenu', 'nothing of ours');
       await pumpEventQueue();
       expect(got, [DesktopCommand.newChat]);
+      expect(window.consumeMenuCommand(), isNull);
       expect(updates, hasLength(1));
       expect(wmCalls, contains('show'));
       for (final l in listening) {
         await l.cancel();
       }
+      // Asked for before the screens were built: kept for them, once.
+      await fromRunner('onMenu', 'settings');
+      await pumpEventQueue();
+      expect(window.consumeMenuCommand(), DesktopCommand.settings);
+      expect(window.consumeMenuCommand(), isNull);
     });
   });
 

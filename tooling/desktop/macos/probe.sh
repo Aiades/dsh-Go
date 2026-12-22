@@ -27,11 +27,10 @@ osascript -e 'tell application "System Events" to count windows of process "DSH 
 python3 - "$out/probe.json" "$app" <<'PY'
 import json, os, sys
 found, app = json.load(open(sys.argv[1])), sys.argv[2]
-want = {"keychain": True, "webView": [True, "true"], "dmg": True, "update": ["success", None]}
+want = {"keychain": True, "webView": [True, "true"], "loginItem": [True, True, True], "dmg": True, "update": ["success", None]}
 wrong = {k: found.get(k) for k, v in want.items() if found.get(k) != v}
 if not os.path.exists(app + "/Contents/Resources/node/bin/node"):
     wrong["replaced"] = False
-print("login item:", found.get("loginItem"))
 sys.exit(f"::error::{wrong}" if wrong else 0)
 PY
 osascript -e 'tell application "DSH Go" to quit' >/dev/null 2>&1 || true

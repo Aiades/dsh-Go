@@ -98,6 +98,9 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
         WidgetsBinding.instance.addPostFrameCallback((_) => runCheck());
       }
       _menuCommands = DesktopWindow.instance.onMenuCommand.listen(_run);
+      if (DesktopWindow.instance.consumeMenuCommand() case final command?) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _run(command));
+      }
     }
   }
 
@@ -220,7 +223,7 @@ class DesktopFrameState extends ConsumerState<DesktopFrame> with SingleTickerPro
 
   /// A command from a Mac's menu bar: what its key does here.
   void _run(DesktopCommand command) {
-    if (!mounted || ref.read(desktopFirstRunDoneProvider) == false) return;
+    if (!mounted || desktopImeComposing() || ref.read(desktopFirstRunDoneProvider) == false) return;
     switch (command) {
       case DesktopCommand.newChat:
         _newChat();

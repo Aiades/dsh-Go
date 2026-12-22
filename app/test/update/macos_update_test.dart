@@ -20,7 +20,7 @@ void main() {
   late List<String> reopened;
   late int quits;
 
-  ProcessResult result(int code, [String err = '']) => ProcessResult(0, code, '', err);
+  ProcessResult result(int code, [String err = '', String out = '']) => ProcessResult(0, code, out, err);
 
   setUp(() {
     debugDesktopAssetKey = 'macos-arm64';
@@ -54,6 +54,10 @@ void main() {
       commands.add(said);
       // hdiutil's mount: one app in it.
       if (said == 'hdiutil attach') Directory('${arguments.last}/DSH Go.app').createSync(recursive: true);
+      if (name == 'plutil') {
+        final which = '${arguments[1]} ${arguments.last.startsWith(app) ? 'this' : 'next'}';
+        return answers[which] ?? result(0, '', arguments[1] == 'CFBundleIdentifier' ? 'ours\n' : '2.4.0\n');
+      }
       final signed = said == 'codesign -dv' ? '$said ${arguments.last == app ? 'this' : 'next'}' : said;
       return answers[signed] ?? result(0);
     },
@@ -89,6 +93,9 @@ void main() {
       'ditto',
       'hdiutil detach',
       'codesign --verify',
+      'plutil -extract',
+      'plutil -extract',
+      'plutil -extract',
       'codesign -dv',
     ]);
     expect((calls.single.arguments as Map)['path'], endsWith('/DSH Go.app'));
@@ -108,6 +115,12 @@ void main() {
       'codesign -dv next': result(0, 'Identifier=x\nTeamIdentifier=not set\n'),
     };
     expect((await installer().install('/tmp/new.dmg')).status, InstallStatus.signature);
+
+    answers = {'CFBundleIdentifier next': result(0, '', 'someone.else\n')};
+    expect((await installer().install('/tmp/new.dmg')).status, InstallStatus.invalid);
+
+    answers = {'CFBundleShortVersionString next': result(0, '', '2.2.0\n')};
+    expect((await installer().install('/tmp/new.dmg')).status, InstallStatus.downgrade);
 
     answers = {'hdiutil attach': result(1)};
     expect((await installer().install('/tmp/new.dmg')).status, InstallStatus.invalid);

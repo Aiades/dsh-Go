@@ -63,17 +63,26 @@ for (const [name, installer] of installers) {
     for (const directory of [join(node, '..'), join(bundled, '..'), theirs, empty]) mkdirSync(directory, { recursive: true });
     symlinkSync(process.execPath, node);
     writeFileSync(bundled, '');
-    writeFileSync(join(theirs, 'npm'), '#!/bin/sh\n', { mode: 0o755 });
+    // As npm comes: a link to its script, beside the Node it belongs to.
+    const script = join(root, 'npm-cli.js');
+    writeFileSync(script, '');
+    symlinkSync(script, join(theirs, 'npm'));
+    writeFileSync(join(theirs, 'node'), '#!/bin/sh\n', { mode: 0o755 });
+    const linked = join(root, 'linked');
+    mkdirSync(linked);
+    symlinkSync(script, join(linked, 'npm'));
     const command = async PATH => {
-      const script = `
+      const code = `
         process.execPath = ${JSON.stringify(node)};
         const {managerCommand} = await import(${JSON.stringify(installer)});
         console.log(JSON.stringify(managerCommand('npm', { env: { PATH: ${JSON.stringify(PATH)} } })));
       `;
-      const { stdout } = await run(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000, env: { ...process.env, HOME: root } });
+      const { stdout } = await run(process.execPath, ['--input-type=module', '-e', code], { timeout: 5000, env: { ...process.env, HOME: root } });
       return JSON.parse(stdout.trim());
     };
-    assert.deepEqual(await command(theirs), { name: 'npm', file: join(theirs, 'npm'), args: [] });
+    // On its own Node: on ours its global packages would go into the bundle.
+    assert.deepEqual(await command(theirs), { name: 'npm', file: join(theirs, 'node'), args: [script] });
+    assert.deepEqual(await command(linked), { name: 'npm', file: node, args: [script, '--prefix', join(root, '.local')] });
     const own = await command(empty);
     // A computer with an npm in one of the usual places keeps using that one.
     if (own.args[0] === bundled) assert.deepEqual(own, { name: 'npm', file: node, args: [bundled, '--prefix', join(root, '.local')] });

@@ -108,6 +108,13 @@ class MacUpdateInstaller implements UpdateInstaller {
       if (!copied || !await _ok('/usr/bin/codesign', ['--verify', '--deep', '--strict', next])) {
         return const InstallResult(InstallStatus.invalid);
       }
+      if (await _info(next, 'CFBundleIdentifier') != await _info(app, 'CFBundleIdentifier')) {
+        return const InstallResult(InstallStatus.invalid);
+      }
+      final version = AppVersion.tryParse(await _info(next, 'CFBundleShortVersionString'));
+      if (AppVersion.tryParse(_currentVersion)?.withBuild(null) case final current? when version == null || current.isNewerThan(version)) {
+        return const InstallResult(InstallStatus.downgrade);
+      }
       final team = await _team(app);
       if (team != null && team != await _team(next)) return const InstallResult(InstallStatus.signature);
       if (await _channel.invokeMethod<bool>('replaceApp', {'path': next}) != true) {
@@ -118,7 +125,11 @@ class MacUpdateInstaller implements UpdateInstaller {
     } finally {
       await work.delete(recursive: true).catchError((_) => work);
     }
-    await _reopen(pid, app);
+    try {
+      await _reopen(pid, app);
+    } on ProcessException {
+      // The new version is in place either way: it is opened by hand then.
+    }
     // After the controller has settled, as on Windows.
     unawaited(Future<void>.delayed(const Duration(milliseconds: 120), _onQuit));
     return const InstallResult(InstallStatus.success);
@@ -129,6 +140,11 @@ class MacUpdateInstaller implements UpdateInstaller {
 
   Future<bool> _ok(String executable, List<String> arguments) async =>
       (await _run(executable, arguments)).exitCode == 0;
+
+  Future<String?> _info(String app, String key) async {
+    final read = await _run('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', '$app/Contents/Info.plist']);
+    return read.exitCode == 0 ? '${read.stdout}'.trim() : null;
+  }
 
   /// Who signed [app]; null for a build without a developer's certificate.
   Future<String?> _team(String app) async {

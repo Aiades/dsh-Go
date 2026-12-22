@@ -143,7 +143,7 @@ bash tooling/build-apk.sh -f arm64 --no-companion
 - **iOS** (macOS + Xcode): запустите `tooling/ios/prepare-engine.sh`, затем соберите `app/` ([app/ios/README.md](app/ios/README.md)).
 - **HarmonyOS**: см. [app/ohos/README.md](app/ohos/README.md) и [руководство по первому устройству](docs/design/harmonyos/first-device.md).
 - **Windows Desktop**: см. `tooling/build-desktop.ps1` и [docs/design/desktop.md](docs/design/desktop.md).
-- **macOS Desktop**: установите Xcode и выполните `tooling/build-desktop-macos.sh --out dist` — получится по одному `.dmg` на каждый тип процессора (см. [docs/design/desktop.md](docs/design/desktop.md)).
+- **macOS Desktop**: установите Flutter 3.47.7 и Xcode и выполните `tooling/build-desktop-macos.sh --out dist` — получится по одному `.dmg` на каждый тип процессора (см. [docs/design/desktop.md](docs/design/desktop.md)).
 - **Linux Desktop (x64)**: установите GTK3-зависимости из [CONTRIBUTING.en.md](CONTRIBUTING.en.md), выполните `tooling/build-desktop-linux.sh --out dist` и запустите `dsh-go-linux-x64-*.AppImage` напрямую (или распакуйте `.tar.gz` и запустите `./dsh_go`; см. [docs/design/desktop.md](docs/design/desktop.md)).
 
 </details>

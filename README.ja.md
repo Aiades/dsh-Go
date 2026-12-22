@@ -143,7 +143,7 @@ bash tooling/build-apk.sh -f arm64 --no-companion
 - **iOS**（macOS + Xcode）：`tooling/ios/prepare-engine.sh` を実行し、`app/` 配下でビルド（[app/ios/README.md](app/ios/README.md)）。
 - **HarmonyOS**：[app/ohos/README.md](app/ohos/README.md) と[初回導入ガイド](docs/design/harmonyos/first-device.md) を参照。
 - **Windows デスクトップ**：`tooling/build-desktop.ps1` と [docs/design/desktop.md](docs/design/desktop.md) を参照。
-- **macOS デスクトップ**：Xcode を入れて `tooling/build-desktop-macos.sh --out dist` を実行すると、チップごとに `.dmg` ができます（[docs/design/desktop.md](docs/design/desktop.md) 参照）。
+- **macOS デスクトップ**：Flutter 3.47.7 と Xcode を入れて `tooling/build-desktop-macos.sh --out dist` を実行すると、チップごとに `.dmg` ができます（[docs/design/desktop.md](docs/design/desktop.md) 参照）。
 - **Linux デスクトップ（x64）**：[CONTRIBUTING.en.md](CONTRIBUTING.en.md) の GTK3 ビルド依存を導入し、`tooling/build-desktop-linux.sh --out dist` を実行して `dsh-go-linux-x64-*.AppImage` を直接起動（または `.tar.gz` を展開・`./dsh_go` を起動。[docs/design/desktop.md](docs/design/desktop.md) 参照）。
 
 </details>

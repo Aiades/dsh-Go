@@ -143,7 +143,7 @@ bash tooling/build-apk.sh -f arm64 --no-companion
 - **iOS** (macOS + Xcode): ejecuta `tooling/ios/prepare-engine.sh` y compila en `app/` ([app/ios/README.md](app/ios/README.md)).
 - **HarmonyOS**: consulta [app/ohos/README.md](app/ohos/README.md) y la [guía inicial](docs/design/harmonyos/first-device.md).
 - **Windows Escritorio**: consulta `tooling/build-desktop.ps1` y [docs/design/desktop.md](docs/design/desktop.md).
-- **macOS Escritorio**: con Xcode instalado, ejecuta `tooling/build-desktop-macos.sh --out dist` y obtendrás un `.dmg` por chip (ver [docs/design/desktop.md](docs/design/desktop.md)).
+- **macOS Escritorio**: con Flutter 3.47.7 y Xcode instalados, ejecuta `tooling/build-desktop-macos.sh --out dist` y obtendrás un `.dmg` por chip (ver [docs/design/desktop.md](docs/design/desktop.md)).
 - **Linux Escritorio (x64)**: instala las dependencias GTK3 indicadas en [CONTRIBUTING.en.md](CONTRIBUTING.en.md), ejecuta `tooling/build-desktop-linux.sh --out dist` y abre `dsh-go-linux-x64-*.AppImage` directamente (o descomprime el `.tar.gz` y ejecuta `./dsh_go`; ver [docs/design/desktop.md](docs/design/desktop.md)).
 
 </details>

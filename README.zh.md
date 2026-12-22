@@ -143,7 +143,7 @@ bash tooling/build-apk.sh -f arm64 --no-companion
 - **iOS**（macOS + Xcode）：先跑 `tooling/ios/prepare-engine.sh`，再到 `app/` 下构建（[app/ios/README.md](app/ios/README.md)）。
 - **鸿蒙**：见 [app/ohos/README.md](app/ohos/README.md) 和[首次上机指南](docs/design/harmonyos/first-device.md)。
 - **Windows 桌面端**：见 `tooling/build-desktop.ps1` 和 [docs/design/desktop.md](docs/design/desktop.md)。
-- **macOS 桌面端**：装好 Xcode 后运行 `tooling/build-desktop-macos.sh --out dist`，每种芯片各出一个 `.dmg`（详见 [docs/design/desktop.md](docs/design/desktop.md)）。
+- **macOS 桌面端**：装好 Flutter 3.47.7 与 Xcode 后运行 `tooling/build-desktop-macos.sh --out dist`，每种芯片各出一个 `.dmg`（详见 [docs/design/desktop.md](docs/design/desktop.md)）。
 - **Linux 桌面端（x64）**：按 [CONTRIBUTING.md](CONTRIBUTING.md) 安装 GTK3 等构建依赖后运行 `tooling/build-desktop-linux.sh --out dist`，直接运行 `dsh-go-linux-x64-*.AppImage`（或解压 `.tar.gz` 运行 `./dsh_go`；详见 [docs/design/desktop.md](docs/design/desktop.md)）。
 
 </details>
