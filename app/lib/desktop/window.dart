@@ -403,11 +403,20 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
       if (path == null) return;
       try {
         final file = File(path);
-        final entry = await file.exists() ? await file.readAsString() : null;
-        autoStart.value = entry != null;
+        if (!await file.exists()) {
+          autoStart.value = false;
+          return;
+        }
+        final entry = await file.readAsString();
+        // Desktop settings switch an entry off by a line in it rather than deleting it.
+        autoStart.value = !RegExp(r'^(Hidden=true|X-GNOME-Autostart-enabled=false)\s*$', multiLine: true).hasMatch(entry);
         // An AppImage carries its version in its name: after an update the entry would still start the
         // old file, or nothing once that is gone.
-        if (entry != null && entry != _linuxAutoStartEntry()) await file.writeAsString(_linuxAutoStartEntry());
+        final starts = RegExp(r'^Exec=.*$', multiLine: true);
+        final now = starts.stringMatch(_linuxAutoStartEntry())!;
+        if (entry.contains(starts) && starts.stringMatch(entry) != now) {
+          await file.writeAsString(entry.replaceFirst(starts, now));
+        }
       } on Object {
         // Unreadable autostart directory leaves the default false.
       }

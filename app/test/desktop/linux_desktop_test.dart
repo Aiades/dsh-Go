@@ -252,6 +252,13 @@ void main() {
       await startAs('/home/alice/dsh-go-linux-x64-2.3.0.AppImage');
       expect(DesktopWindow.instance.autoStart.value, isTrue);
       expect(entry.readAsStringSync(), contains('Exec="/home/alice/dsh-go-linux-x64-2.3.0.AppImage" --minimized'));
+
+      // Switched off in the desktop's own settings: it stays off, and is shown so.
+      entry.writeAsStringSync(entry.readAsStringSync().replaceFirst('enabled=true', 'enabled=false'));
+      await startAs(r'/home/alice/$new/dsh-go-linux-x64-2.4.0.AppImage');
+      expect(DesktopWindow.instance.autoStart.value, isFalse);
+      expect(entry.readAsStringSync(), contains('X-GNOME-Autostart-enabled=false'));
+      expect(entry.readAsStringSync(), contains('2.4.0.AppImage" --minimized'));
     });
 
     test('LocalHostPlace.resolveBundledNode prefers existing DSH_BUNDLED_NODE and falls back to bundle Node', () {
