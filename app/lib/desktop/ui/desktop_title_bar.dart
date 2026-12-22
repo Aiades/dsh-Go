@@ -32,7 +32,7 @@ class DesktopTitleBar extends ConsumerWidget {
   static const foldKeyCentre = 34.0;
 
   /// What macOS' three buttons take in the corner (macos/Runner/MainFlutterWindow.swift).
-  static const systemKeysWidth = 56.0;
+  static const systemKeysWidth = 66.0;
 
   final bool folded;
 

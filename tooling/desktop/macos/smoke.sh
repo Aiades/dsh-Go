@@ -69,9 +69,11 @@ IFS=, read -r x y w h <<<"$(frame)"
 step "the title bar moves the window"
 pointer drag $((x + 300)) $((y + 20)) $((x + 360)) $((y + 60))
 moved=$(frame); echo "$x,$y,$w,$h -> $moved"
-[[ "$moved" == "$((x + 60)),$((y + 40)),$w,$h" ]] || fail "dragging the title bar did not move the window"
+IFS=, read -r x2 y2 w2 h2 <<<"$moved"
+# The drag starts once the pointer has gone a few points.
+((x2 - x >= 50 && x2 - x <= 70 && y2 - y >= 30 && y2 - y <= 50 && w2 == w && h2 == h)) || fail "dragging the title bar did not move the window"
 step "a double-click on it zooms once"
-pointer double $((x + 360)) $((y + 60))
+pointer double $((x2 + 300)) $((y2 + 20))
 zoomed=$(frame); echo "$moved -> $zoomed"
 [[ "$zoomed" != "$moved" ]] || fail "a double-click changed nothing (or twice)"
 IFS=, read -r x y w h <<<"$zoomed"
