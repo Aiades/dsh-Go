@@ -101,12 +101,14 @@ jobs:
         run: tooling/desktop/macos/native-test.sh
 
       - name: Build both disk images
+        id: images
         run: tooling/build-desktop-macos.sh --out dist
 
       - name: Install and walk through it
         run: tooling/desktop/macos/smoke.sh dist/dsh-go-macos-arm64-*.dmg "$RUNNER_TEMP/screens"
 
       - name: Keychain, WebView, login item, and updating itself
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
         run: tooling/desktop/macos/probe.sh dist/dsh-go-macos-arm64-*.dmg "$RUNNER_TEMP/screens"
 
       - name: Upload the pictures

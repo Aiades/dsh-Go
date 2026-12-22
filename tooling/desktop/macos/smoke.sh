@@ -14,7 +14,13 @@ host="$HOME/.dsh-go/agents/host.json"
 mkdir -p "$shots"
 
 step() { printf '\n== %s\n' "$*"; }
-fail() { screencapture -x "$shots/failed.png" || true; echo "::error::$*"; exit 1; }
+# One failure does not hide the ones after it.
+failures=0
+fail() {
+  failures=$((failures + 1))
+  screencapture -x "$shots/failed-$failures.png" || true
+  echo "::error::$*"
+}
 # until <seconds> <what> <command...>
 until_true() {
   local seconds="$1" what="$2" i; shift 2
@@ -23,7 +29,7 @@ until_true() {
 }
 running() { pgrep -xq "DSH Go"; }
 stopped() { ! running; }
-ui() { osascript -e "tell application \"System Events\" to tell process \"DSH Go\" to $1"; }
+ui() { osascript -e "tell application \"System Events\" to tell process \"DSH Go\" to $1" 2>&1 || true; }
 # Flutter puts the quit off until Dart is done with it, which AppleScript reports as "User canceled".
 quit() { osascript -e 'tell application "DSH Go" to quit' >/dev/null 2>&1 || true; }
 windows() { [[ "$(ui 'count windows')" == "$1" ]]; }
@@ -72,15 +78,20 @@ moved=$(frame); echo "$x,$y,$w,$h -> $moved"
 IFS=, read -r x2 y2 w2 h2 <<<"$moved"
 # The drag starts once the pointer has gone a few points.
 ((x2 - x >= 50 && x2 - x <= 70 && y2 - y >= 30 && y2 - y <= 50 && w2 == w && h2 == h)) || fail "dragging the title bar did not move the window"
-step "a double-click on it zooms once"
-pointer double $((x2 + 300)) $((y2 + 20))
-zoomed=$(frame); echo "$moved -> $zoomed"
-[[ "$zoomed" != "$moved" ]] || fail "a double-click changed nothing (or twice)"
+step "a double-click on it zooms once, another brings it back"
+ui 'set size of window 1 to {900, 610}' >/dev/null
+ui 'set position of window 1 to {70, 60}' >/dev/null
+sleep 1
+small=$(frame)
+IFS=, read -r x y w h <<<"$small"
+pointer double $((x + 200)) $((y + 20))
+zoomed=$(frame)
 IFS=, read -r x y w h <<<"$zoomed"
-pointer double $((x + 300)) $((y + 20))
-echo "back: $(frame)"
-[[ "$(frame)" == "$moved" ]] || fail "a second double-click did not bring it back"
-IFS=, read -r x y w h <<<"$moved"
+pointer double $((x + 200)) $((y + 20))
+echo "$small -> $zoomed -> $(frame)"
+[[ "$zoomed" != "$small" ]] || fail "a double-click changed nothing (or twice)"
+[[ "$(frame)" == "$small" ]] || fail "a second double-click did not bring it back"
+IFS=, read -r x y w h <<<"$(frame)"
 step "a click beside the buttons folds the sidebar"
 pointer click $((x + 90)) $((y + 20))
 shot folded 1
@@ -124,4 +135,5 @@ shot dark 6
 step "leave"
 quit
 until_true 15 "it did not quit at the end" stopped
+((failures == 0)) || { echo "$failures failed"; exit 1; }
 echo "all good"
