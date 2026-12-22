@@ -65,7 +65,7 @@ for (const [name, installer] of installers) {
     writeFileSync(bundled, '');
     // As npm comes: a link to its script, beside the Node it belongs to.
     const script = join(root, 'npm-cli.js');
-    writeFileSync(script, '');
+    writeFileSync(script, '', { mode: 0o755 });
     symlinkSync(script, join(theirs, 'npm'));
     writeFileSync(join(theirs, 'node'), '#!/bin/sh\n', { mode: 0o755 });
     const linked = join(root, 'linked');

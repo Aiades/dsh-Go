@@ -4,7 +4,7 @@ library;
 import 'dart:async' show StreamController, StreamSubscription, Timer;
 import 'dart:convert';
 import 'dart:developer' show log;
-import 'dart:io' show Directory, File, FileSystemEntity, FileSystemEntityType, FileSystemException, Link, PathNotFoundException, Platform, Process, ProcessException, pid;
+import 'dart:io' show Directory, File, FileSystemEntity, FileSystemEntityType, FileSystemException, Link, PathNotFoundException, Platform;
 import 'dart:math' as math;
 import 'dart:typed_data';
 

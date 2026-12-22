@@ -68,15 +68,6 @@ const _noCheckpointOnClose = 1006;
 }
 
 int? _journalHandleCount(String path) {
-  if (Platform.isMacOS) {
-    // `/dev/fd` there has an inode of its own for each descriptor: nothing in it can be matched to the file.
-    try {
-      final open = Process.runSync('/usr/sbin/lsof', ['-nP', '-a', '-p', '$pid', '-Ff', '--', path]);
-      return open.exitCode == 0 ? RegExp(r'^f\d+$', multiLine: true).allMatches('${open.stdout}').length : null;
-    } on ProcessException {
-      return null;
-    }
-  }
   final unixProc = Platform.isLinux || Platform.isAndroid || Platform.operatingSystem == 'ohos';
   final handles = Directory(unixProc ? '/proc/self/fd' : '/dev/fd');
   try {
