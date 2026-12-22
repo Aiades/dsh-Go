@@ -358,17 +358,17 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
     return false;
   }
 
+  String _linuxAutoStartEntry() => linuxAutoStartEntry(
+    linuxAutoStartExecutable(resolvedExecutable: debugResolvedExecutable, environment: debugEnvironment),
+  );
+
   Future<bool> _setLinuxAutoStart(bool value) async {
     final path = linuxAutoStartPath(environment: debugEnvironment);
     if (path == null) return false;
     final file = File(path);
     try {
       if (value) {
-        final executable = linuxAutoStartExecutable(
-          resolvedExecutable: debugResolvedExecutable,
-          environment: debugEnvironment,
-        );
-        final content = linuxAutoStartEntry(executable);
+        final content = _linuxAutoStartEntry();
         await file.parent.create(recursive: true);
         await file.writeAsString(content);
       } else {
@@ -402,7 +402,12 @@ class DesktopWindow with WindowListener, TrayListener, WidgetsBindingObserver im
       final path = linuxAutoStartPath(environment: debugEnvironment);
       if (path == null) return;
       try {
-        autoStart.value = await File(path).exists();
+        final file = File(path);
+        final entry = await file.exists() ? await file.readAsString() : null;
+        autoStart.value = entry != null;
+        // An AppImage carries its version in its name: after an update the entry would still start the
+        // old file, or nothing once that is gone.
+        if (entry != null && entry != _linuxAutoStartEntry()) await file.writeAsString(_linuxAutoStartEntry());
       } on Object {
         // Unreadable autostart directory leaves the default false.
       }

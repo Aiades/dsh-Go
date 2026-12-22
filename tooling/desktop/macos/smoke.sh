@@ -24,6 +24,8 @@ until_true() {
 running() { pgrep -xq "DSH Go"; }
 stopped() { ! running; }
 ui() { osascript -e "tell application \"System Events\" to tell process \"DSH Go\" to $1"; }
+# Flutter puts the quit off until Dart is done with it, which AppleScript reports as "User canceled".
+quit() { osascript -e 'tell application "DSH Go" to quit' >/dev/null 2>&1 || true; }
 windows() { [[ "$(ui 'count windows')" == "$1" ]]; }
 frame() { ui 'get {position, size} of window 1' | tr -d ' '; }
 shot() { sleep "${2:-2}"; screencapture -x "$shots/$1.png"; }
@@ -51,7 +53,7 @@ shot first-run 6
 ui 'get name of menu bar items of menu bar 1'
 
 step "quit from the app menu"
-osascript -e 'tell application "DSH Go" to quit'
+quit
 until_true 15 "it did not quit" stopped
 [[ ! -s "$host" ]] || ! pgrep -fq "Resources/node/bin/node" || fail "the host stayed behind"
 
@@ -118,6 +120,6 @@ until_true 60 "the window did not open in the dark" windows 1
 shot dark 6
 
 step "leave"
-osascript -e 'tell application "DSH Go" to quit'
+quit
 until_true 15 "it did not quit at the end" stopped
 echo "all good"

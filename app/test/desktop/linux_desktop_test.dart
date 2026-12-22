@@ -239,6 +239,21 @@ void main() {
       expect(written, contains('Exec="/home/alice/My Apps/dsh-go-linux-x64-2.2.0.AppImage" --minimized'));
     });
 
+    test('an updated AppImage takes the autostart entry over from the old file', () async {
+      final entry = File('${tempDir.path}/autostart/dsh-go.desktop');
+      Future<void> startAs(String appImage) async {
+        DesktopWindow.instance.debugEnvironment = {'XDG_CONFIG_HOME': tempDir.path, 'APPIMAGE': appImage};
+        await DesktopWindow.instance.debugSyncAutoStart();
+      }
+
+      await startAs('/home/alice/dsh-go-linux-x64-2.2.0.AppImage');
+      expect(entry.existsSync(), isFalse);
+      expect(await DesktopWindow.instance.setAutoStart(true), isTrue);
+      await startAs('/home/alice/dsh-go-linux-x64-2.3.0.AppImage');
+      expect(DesktopWindow.instance.autoStart.value, isTrue);
+      expect(entry.readAsStringSync(), contains('Exec="/home/alice/dsh-go-linux-x64-2.3.0.AppImage" --minimized'));
+    });
+
     test('LocalHostPlace.resolveBundledNode prefers existing DSH_BUNDLED_NODE and falls back to bundle Node', () {
       const staged = '/home/alice/.dsh-go/runtime/node-22.24.0/node';
       const inMount = '/tmp/.mount_dsh_goXYZ/usr/bin/data/node/node';
