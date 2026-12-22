@@ -35,7 +35,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-macos-${{ github.event.pull_request.number || github.ref }}
+  # A macos/** branch with a pull request runs once, not for both.
+  group: desktop-macos-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -110,6 +111,12 @@ jobs:
       - name: Keychain, WebView, login item, and updating itself
         if: ${{ !cancelled() && steps.images.outcome == 'success' }}
         run: tooling/desktop/macos/probe.sh dist/dsh-go-macos-arm64-*.dmg "$RUNNER_TEMP/screens"
+
+      - name: Open the Intel one under Rosetta
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        run: |
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+          tooling/desktop/macos/smoke.sh dist/dsh-go-macos-x64-*.dmg "$RUNNER_TEMP/screens/intel" brief
 
       - name: Upload the pictures
         if: always()

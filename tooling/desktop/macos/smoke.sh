@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs a built .dmg on this Mac and walks through what only a real one shows: the host starting
 # from the app's own Node, the window's buttons, closing, coming back, full screen, quitting.
-#   tooling/desktop/macos/smoke.sh <dmg> <folder for the pictures>
+#   tooling/desktop/macos/smoke.sh <dmg> <folder for the pictures> [brief]
+# brief: only that it opens, starts its host and quits (the Intel one, under Rosetta).
 # For a throwaway Mac (CI): it replaces /Applications/DSH Go.app and this account's DSH Go settings,
 # and moves the pointer. The terminal needs Accessibility and Screen Recording.
 set -euo pipefail
@@ -63,11 +64,19 @@ quit
 until_true 15 "it did not quit" stopped
 [[ ! -s "$host" ]] || ! pgrep -fq "Resources/node/bin/node" || fail "the host stayed behind"
 
+finish() {
+  ((failures == 0)) || { echo "$failures failed"; exit 1; }
+  echo "all good"
+  exit 0
+}
+[[ "${3:-}" != brief ]] || finish
+
 step "the desktop"
 defaults write "$id" "flutter.desktop_first_run_done" -bool true
 open -a "$app"
 until_true 60 "the window did not open again" windows 1
-shot light 8
+shot notice 4
+shot light 6
 buttons=$(ui 'get position of buttons of window 1' | tr -d ' ')
 echo "window $(frame), buttons $buttons"
 
@@ -135,5 +144,4 @@ shot dark 6
 step "leave"
 quit
 until_true 15 "it did not quit at the end" stopped
-((failures == 0)) || { echo "$failures failed"; exit 1; }
-echo "all good"
+finish
