@@ -52,3 +52,31 @@ for (const [name, installer] of installers) {
     assert.deepEqual(found, { name: 'npm', file: node, args: [scriptFile] });
   });
 }
+
+for (const [name, installer] of installers) {
+  test(`${name}: the Mac app's own npm stands in only for a missing one, and installs outside the bundle`, posix, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-manager-app-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const node = join(root, 'DSH Go.app', 'Contents', 'Resources', 'node', 'bin', 'node');
+    const bundled = join(root, 'DSH Go.app', 'Contents', 'Resources', 'node', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const theirs = join(root, 'theirs'), empty = join(root, 'empty');
+    for (const directory of [join(node, '..'), join(bundled, '..'), theirs, empty]) mkdirSync(directory, { recursive: true });
+    symlinkSync(process.execPath, node);
+    writeFileSync(bundled, '');
+    writeFileSync(join(theirs, 'npm'), '#!/bin/sh\n', { mode: 0o755 });
+    const command = async PATH => {
+      const script = `
+        process.execPath = ${JSON.stringify(node)};
+        const {managerCommand} = await import(${JSON.stringify(installer)});
+        console.log(JSON.stringify(managerCommand('npm', { env: { PATH: ${JSON.stringify(PATH)} } })));
+      `;
+      const { stdout } = await run(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000, env: { ...process.env, HOME: root } });
+      return JSON.parse(stdout.trim());
+    };
+    assert.deepEqual(await command(theirs), { name: 'npm', file: join(theirs, 'npm'), args: [] });
+    const own = await command(empty);
+    // A computer with an npm in one of the usual places keeps using that one.
+    if (own.args[0] === bundled) assert.deepEqual(own, { name: 'npm', file: node, args: [bundled, '--prefix', join(root, '.local')] });
+    else assert.ok(!own.file.startsWith(root));
+  });
+}

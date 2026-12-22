@@ -11,6 +11,7 @@ on:
       - 'app/macos/**'
       - 'app/lib/desktop/**'
       - 'app/lib/update/macos_installer.dart'
+      - 'app/integration_test/macos_probe.dart'
       - 'app/pubspec.*'
       - 'runtime/agent-host/**'
       - 'tooling/build-desktop-macos.sh'
@@ -22,6 +23,7 @@ on:
       - 'app/macos/**'
       - 'app/lib/desktop/**'
       - 'app/lib/update/macos_installer.dart'
+      - 'app/integration_test/macos_probe.dart'
       - 'app/pubspec.*'
       - 'runtime/agent-host/**'
       - 'tooling/build-desktop-macos.sh'
@@ -104,12 +106,15 @@ jobs:
       - name: Install and walk through it
         run: tooling/desktop/macos/smoke.sh dist/dsh-go-macos-arm64-*.dmg "$RUNNER_TEMP/screens"
 
+      - name: Keychain, WebView, login item, and updating itself
+        run: tooling/desktop/macos/probe.sh dist/dsh-go-macos-arm64-*.dmg "$RUNNER_TEMP/screens"
+
       - name: Upload the pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-desktop-screens
-          path: ${{ runner.temp }}/screens/*.png
+          path: ${{ runner.temp }}/screens
           if-no-files-found: ignore
           retention-days: 7
 
