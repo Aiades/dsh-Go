@@ -152,8 +152,8 @@ Linux 桌面端与 Windows 共用 `app/lib/desktop/`、独立 Agent 主机和 No
 
 以下能力当前仅 Windows 桌面端实现，Linux 上已按平台能力降级或隐藏：
 
-- **剪贴板图片与文件粘贴附件**：普通纯文本粘贴正常工作；`DesktopClipboardReader`（粘贴剪贴板图片或复制的文件）仅实现 Windows `dsh/windows` 通道，Linux 请通过文件选择器添加附件。
-- **系统文件拖拽（Drag-and-Drop）**：`DesktopFileDrop` 依赖 Windows `dsh/windows` 拖拽回调，Linux 暂不支持从文件管理器拖入窗口添加附件。
+- **剪贴板图片与文件粘贴附件**：普通纯文本粘贴正常工作；`DesktopClipboardReader`（粘贴剪贴板图片或复制的文件）仅实现 Windows `dsh/desktop` 通道，Linux 请通过文件选择器添加附件。
+- **系统文件拖拽（Drag-and-Drop）**：`DesktopFileDrop` 依赖 Windows `dsh/desktop` 拖拽回调，Linux 暂不支持从文件管理器拖入窗口添加附件。
 - **界面提示音**：`dsh/feel` 仅在 Windows 上通过 `winmm.dll` 播放 WAV；Linux 上 `probe` 返回 `{haptics: false, sounds: false}`，设置中的声音分区自动隐藏，无提示音。
 - **Windows 防火墙 UAC 提权**：仅 Windows 适用；Linux 上 `GET /dsh-go/v1/gateway` 返回 `firewall: null`，首次向导与设备页均不显示防火墙卡片（如本机启用了 ufw/firewalld，请按需放行局域网入站）。
 - **应用内自更新**：Linux 暂无应用内安装器，`appUpdateProvider` 中 `checkable` 为 `false`，首次向导第 2 步自动更新开关与第 4 步摘要均不展示该项；升级需下载新版便携包覆盖或从源码重新构建。

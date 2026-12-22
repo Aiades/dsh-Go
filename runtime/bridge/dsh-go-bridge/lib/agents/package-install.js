@@ -19,7 +19,10 @@ export function managerCommand(name, { env = process.env } = {}) {
   const bin = dirname(process.execPath);
   const entryAt = directory => entries.map(entry => join(directory, 'node_modules', name, 'bin', entry)).find(existsSync);
   const bundled = entryAt(join(bin, '..', 'lib')) ?? entryAt(bin);
-  if (bundled) return { name, file: process.execPath, args: [bundled] };
+  // The Mac app carries its own Node and npm. Nothing may be installed into a signed bundle, and an
+  // npm the person already has knows where its own globals go: that one comes first.
+  const inApp = /\.app\/Contents\//.test(bin);
+  if (bundled && !inApp) return { name, file: process.execPath, args: [bundled] };
   const rawPath = env[pathKeyOf(env)] ?? '';
   const pathDirs = splitPathEnv(rawPath);
   const home = homedir();
@@ -56,6 +59,7 @@ export function managerCommand(name, { env = process.env } = {}) {
       } catch { /* Another PATH entry may contain the command. */ }
     }
   }
+  if (bundled) return { name, file: process.execPath, args: [bundled, '--prefix', join(home, '.local')] };
   return undefined;
 }
 

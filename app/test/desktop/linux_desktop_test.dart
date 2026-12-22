@@ -500,7 +500,7 @@ void main() {
       const firewall = WindowsFirewallChannel(isWindows: false);
       expect((await firewall.allowHost(program: '/opt/dsh-go/data/node/node')).outcome, WindowsFirewallOutcome.unavailable);
 
-      const clipboard = WindowsDesktopClipboardReader(isWindows: false);
+      const clipboard = RunnerClipboardReader(supported: false);
       expect(await clipboard.hasAttachment(), isFalse);
       expect(await clipboard.readAttachment(), isA<DesktopClipboardNone>());
     });
@@ -925,6 +925,9 @@ class _FakeFileStat implements FileStat {
 }
 
 class _FakeWindowControls implements WindowControls {
+  @override
+  final ValueNotifier<bool> fullScreen = ValueNotifier(false);
+
   @override
   final ValueNotifier<bool> maximized = ValueNotifier(false);
 

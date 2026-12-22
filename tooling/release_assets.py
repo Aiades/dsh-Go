@@ -316,6 +316,14 @@ def main() -> None:
         help="Windows x64 desktop installer (-setup.exe) or portable zip to include under assets['windows-x64']",
     )
     parser.add_argument(
+        "--desktop-macos",
+        action="append",
+        type=pathlib.Path,
+        default=[],
+        metavar="PATH",
+        help="dsh-go-macos-<arm64|x64>-*.dmg from build-desktop-macos.sh (once per chip), under assets['macos-<chip>']",
+    )
+    parser.add_argument(
         "apks",
         nargs="*",
         metavar="FLAVOR=PATH",
@@ -397,6 +405,26 @@ def main() -> None:
         if args.base_url:
             desk_entry["url"] = args.base_url.rstrip("/") + "/" + desk_asset
         assets["windows-x64"] = desk_entry
+
+    for mac_src in args.desktop_macos:
+        if channel != "release":
+            sys.exit("--desktop-macos is only supported for --channel release")
+        chip = re.match(r"dsh-go-macos-(arm64|x64)-.+\.dmg$", mac_src.name)
+        if not chip or not mac_src.is_file():
+            sys.exit(f"--desktop-macos expects an existing dsh-go-macos-<arm64|x64>-*.dmg: {mac_src}")
+        mac_key = f"macos-{chip.group(1)}"
+        if mac_key in assets:
+            sys.exit(f"--desktop-macos names {mac_key} twice")
+        mac_asset = f"{prefix}-{mac_key}-{name}.dmg"
+        mac_target = args.out / mac_asset
+        if mac_src.resolve() != mac_target.resolve():
+            shutil.copyfile(mac_src, mac_target)
+        mac_digest = sha256(mac_target)
+        sums.append(f"{mac_digest}  {mac_asset}")
+        mac_entry = {"name": mac_asset, "size": mac_target.stat().st_size, "sha256": mac_digest}
+        if args.base_url:
+            mac_entry["url"] = args.base_url.rstrip("/") + "/" + mac_asset
+        assets[mac_key] = mac_entry
 
     tag = f"v{name}"
     for stale in args.out.glob("*.dshdelta"):

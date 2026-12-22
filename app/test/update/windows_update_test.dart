@@ -23,7 +23,7 @@ import 'support.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  const channel = MethodChannel('dsh/windows');
+  const channel = MethodChannel('dsh/desktop');
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   late Directory dir;
   late FakeHttp http;
