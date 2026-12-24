@@ -1,0 +1,11 @@
+name: test-macos-pools
+on: workflow_dispatch
+jobs:
+  t14:
+    runs-on: macos-14
+    steps:
+      - run: uname -m && sw_vers
+  tlatest:
+    runs-on: macos-latest
+    steps:
+      - run: uname -m && sw_vers
