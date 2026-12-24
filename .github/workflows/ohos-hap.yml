@@ -164,7 +164,7 @@ jobs:
 
           # 2. Verified prebuilt OHOS arm64-v8a native libs from public bootstrap release
           gh release download "${NATIVE_BOOTSTRAP_TAG}" \
-            --repo "${{ github.repository }}" \
+            --repo "ccch1mneyyy/dsh-Go" \
             --pattern "${NATIVE_BOOTSTRAP_ASSET}" \
             --dir "$work"
           echo "${NATIVE_BOOTSTRAP_SHA256}  ${work}/${NATIVE_BOOTSTRAP_ASSET}" | sha256sum -c -
