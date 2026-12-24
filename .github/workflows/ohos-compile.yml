@@ -1,19 +1,8 @@
-# Compiles the whole app for HarmonyOS arm64 up to libapp.so on a macOS runner,
-# where oh-flutter publishes its AOT tools (app/ohos/README.md). Needs no secrets:
-# packaging and signing a HAP is a later job, once Command Line Tools and a
-# signing profile exist.
-name: OHOS compile
+name: OHOS compile (local macOS runner)
 
-# On main it runs after a merge, not on pull requests, so no PR waits for the macOS runner;
-# a change to the shared app that breaks the HarmonyOS build shows up on main's run.
+# Same cmake/flutter flow as upstream ohos-compile.yml, but executes on the
+# self-hosted runner where the staged v2.3.3 source and oh-flutter SDK live.
 on:
-  push:
-    branches: [main, 'claude/harmonyos-ohos', 'ohos/**']
-    paths:
-      - 'app/**'
-      - 'packages/**'
-      - 'tooling/ohos/**'
-      - '.github/workflows/ohos-compile.yml'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -26,118 +15,94 @@ permissions:
   contents: read
 
 concurrency:
-  group: ohos-compile-${{ inputs.source_sha || github.ref }}-main15
-  cancel-in-progress: true
+  group: ohos-compile-${{ inputs.source_sha || github.ref }}-localmac
+  cancel-in-progress: false
 
 jobs:
   compile:
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: [self-hosted, dshgo-mac]
+    timeout-minutes: 60
     env:
-      FLUTTER_OHOS_TAG: 3.47.9-ohos-1.0.0
       FLUTTER_OHOS_COMMIT: e5f752df3e25ec897da3c98a74bcced7c21b0bd3
+      DSHGO_LOCAL_SRC: /Users/mac/Desktop/杂七杂八/dshgo-ohos-build/src
+      DSHGO_LOCAL_FLUTTER: /Users/mac/Desktop/杂七杂八/dshgo-ohos-build/flutter-ohos
+      DSHGO_HOME: /Users/mac/Desktop/杂七杂八/dshgo-ohos-build/home
+      DSHGO_PUB_CACHE: /Users/mac/Desktop/杂七杂八/dshgo-ohos-build/pub-cache
     steps:
       - name: Validate the requested source commit
-        if: inputs.source_sha != ''
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          set -euo pipefail
           if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'source_sha must be a full lowercase commit SHA' >&2
             exit 1
           fi
+          if [[ "$SOURCE_SHA" != "da15c4d81b3c56b58c070838898fcb7a3df33d73" ]]; then
+            echo "This runner only has the v2.3.3 worktree staged; got $SOURCE_SHA" >&2
+            exit 1
+          fi
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.source_sha && 'ccch1mneyyy/dsh-Go' || github.repository }}
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-
-      # oh-flutter comes from atomgit, its tools from Huawei's OBS and the OHOS plugins
-      # from gitcode, and each of them drops connections from GitHub's runners now and
-      # then (three failed runs in a row on 2026-11-06). Cached, a run fetches none of
-      # them; when it has to, it tries five times a minute apart. A branch reads its own
-      # cache and main's, so a new ohos/ branch fetches only while main has none, and a
-      # runner's DNS failure can outlast a minute (2026-11-15, twice).
-      - name: Restore oh-flutter
-        id: sdk
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/flutter-ohos
-          key: flutter-ohos-${{ env.FLUTTER_OHOS_COMMIT }}-${{ hashFiles('tooling/ohos/patch_framework.py') }}
-
-      - name: Install oh-flutter
-        if: steps.sdk.outputs.cache-hit != 'true'
+      - name: Stage the local v2.3.3 worktree
         run: |
-          for attempt in 1 2 3 4 5; do
-            rm -rf ~/flutter-ohos
-            git clone --depth 1 --branch "$FLUTTER_OHOS_TAG" https://atomgit.com/oh-flutter/flutter_flutter.git ~/flutter-ohos && break
-            [ "$attempt" = 5 ] && exit 1
-            sleep 60
-          done
-
-      - name: Put oh-flutter on the path
-        run: |
-          test "$(git -C ~/flutter-ohos rev-parse HEAD)" = "$FLUTTER_OHOS_COMMIT"
-          echo "$HOME/flutter-ohos/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          test -f "$DSHGO_LOCAL_SRC/app/pubspec.yaml"
+          test -x "$DSHGO_LOCAL_FLUTTER/bin/flutter"
+          test "$(git -C "$DSHGO_LOCAL_FLUTTER" rev-parse HEAD)" = "$FLUTTER_OHOS_COMMIT"
+          mkdir -p "$GITHUB_WORKSPACE"
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='app/.dart_tool' \
+            --exclude='app/build' \
+            --exclude='app/ohos/.vendor' \
+            "$DSHGO_LOCAL_SRC"/ "$GITHUB_WORKSPACE"/
+          grep -q '^version: 2.3.3+1$' app/pubspec.yaml
+          test -f app/lib/ui/phone/skydive/skydive_background.dart
+          test -f app/lib/l10n/gen/app_localizations_zh.dart
+          echo "staged app_localizations.dart: $(wc -c < app/lib/l10n/gen/app_localizations.dart) bytes"
 
       - name: Patch the framework's HarmonyOS branches
-        run: python3 tooling/ohos/patch_framework.py ~/flutter-ohos
+        run: python3 tooling/ohos/patch_framework.py "$DSHGO_LOCAL_FLUTTER"
 
       - name: Fetch the SDK's own tools
+        env:
+          HOME: ${{ env.DSHGO_HOME }}
+          PUB_CACHE: ${{ env.DSHGO_PUB_CACHE }}
+          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config"
+          export PATH="$DSHGO_LOCAL_FLUTTER/bin:$PATH"
           flutter --version
-          for attempt in 1 2 3 4 5; do
-            flutter precache --ohos && break
-            [ "$attempt" = 5 ] && exit 1
-            sleep 60
-          done
+          flutter precache --ohos
 
-      - name: Save oh-flutter
-        if: steps.sdk.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/flutter-ohos
-          key: ${{ steps.sdk.outputs.cache-primary-key }}
-
-      - name: Restore the pub cache
-        id: pub
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pub-cache
-          key: ohos-pub-${{ env.FLUTTER_OHOS_COMMIT }}-${{ hashFiles('app/pubspec.lock', 'app/ohos/pubspec_overrides.ohos.yaml', 'packages/*/pubspec.yaml') }}
-          restore-keys: ohos-pub-${{ env.FLUTTER_OHOS_COMMIT }}-
-
-      # dart pub, not flutter pub: the latter goes on to refresh the ohos project,
-      # which needs the HarmonyOS SDK this job does without.
       - name: Resolve dependencies with the OHOS plugins
         working-directory: app
+        env:
+          HOME: ${{ env.DSHGO_HOME }}
+          PUB_CACHE: ${{ env.DSHGO_PUB_CACHE }}
+          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: |
-          get() {
-            for attempt in 1 2 3; do
-              dart pub get && return
-              [ "$attempt" = 3 ] && return 1
-              sleep 20
-            done
-          }
+          set -euo pipefail
+          export PATH="$DSHGO_LOCAL_FLUTTER/bin:$PATH"
+          export GIT_TERMINAL_PROMPT=0
           cp ohos/pubspec_overrides.ohos.yaml pubspec_overrides.yaml
-          get
+          dart pub get
           python3 ../tooling/ohos/vendor_platform_switches.py
-          get
+          dart pub get
 
-      - name: Save the pub cache
-        if: steps.pub.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.pub-cache
-          key: ${{ steps.pub.outputs.cache-primary-key }}
-
-      # No icon tree shaking: oh-flutter's const_finder snapshot fails on its own Dart
-      # with "Invalid SDK hash".
       - name: Compile to libapp.so
         working-directory: app
+        env:
+          HOME: ${{ env.DSHGO_HOME }}
+          PUB_CACHE: ${{ env.DSHGO_PUB_CACHE }}
+          FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: |
-          # dDartDefines is ENABLE_FLEX_OVERFLOW=false in base64, see tooling/ohos/build-hap.sh.
+          set -euo pipefail
+          export PATH="$DSHGO_LOCAL_FLUTTER/bin:$PATH"
           flutter assemble \
             -dTargetPlatform=ohos-arm64 \
             -dBuildMode=release \
@@ -150,6 +115,7 @@ jobs:
       - name: Report the result
         working-directory: app
         run: |
+          set -euo pipefail
           find build/ohos-aot -maxdepth 2 | head -20
           lib="$(find build/ohos-aot .dart_tool/flutter_build \( -name app.so -o -name libapp.so \) | head -1)"
           test -n "$lib"
@@ -157,8 +123,6 @@ jobs:
           echo "$(basename "$lib"): $(wc -c < "$lib") bytes" >> "$GITHUB_STEP_SUMMARY"
           wc -c "$lib"
 
-      # The Dart half of a HAP. tooling/ohos/check-arkts.sh --full packages it with
-      # the native libraries, which are cross-compiled on Linux.
       - name: Keep the compiled app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
