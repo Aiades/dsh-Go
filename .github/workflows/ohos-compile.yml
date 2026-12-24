@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ohos-compile-${{ inputs.source_sha || github.ref }}-localmac
@@ -123,11 +123,19 @@ jobs:
           echo "$(basename "$lib"): $(wc -c < "$lib") bytes" >> "$GITHUB_STEP_SUMMARY"
           wc -c "$lib"
 
-      - name: Keep the compiled app
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ohos-aot-${{ inputs.source_sha || github.sha }}
-          path: app/build/ohos-aot
-          if-no-files-found: error
-          overwrite: ${{ inputs.source_sha != '' }}
-          retention-days: 14
+      - name: Publish the compiled app as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          GH=/Users/mac/.local/bin/gh
+          TAG="ohos-aot-${SOURCE_SHA}"
+          asset="${RUNNER_TEMP}/ohos-aot-${SOURCE_SHA}.tar.gz"
+          tar -czf "$asset" -C app/build ohos-aot
+          "$GH" release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            "$GH" release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "OHOS AOT ${SOURCE_SHA}" \
+              --notes "Dart AOT for dsh-Go ${SOURCE_SHA}" \
+              --prerelease
+          "$GH" release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
