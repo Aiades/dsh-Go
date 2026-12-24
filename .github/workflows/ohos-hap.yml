@@ -24,7 +24,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ohos-hap-${{ inputs.source_sha || github.ref }}
+  group: ohos-hap-${{ inputs.source_sha || github.ref }}-main15
   cancel-in-progress: false
 
 env:
