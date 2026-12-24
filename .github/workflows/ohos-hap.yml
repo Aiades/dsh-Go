@@ -14,7 +14,7 @@ on:
         type: string
         default: ''
       aot_run_id:
-        description: Optional ohos-compile.yml run ID to reuse existing ohos-aot-<sha> artifact
+        description: Non-empty skips compile and uses the ohos-aot-<sha> release asset
         required: false
         type: string
         default: ''
@@ -190,7 +190,6 @@ jobs:
           rm -rf "$work"
 
       - name: Download ohos-aot release asset
-        if: ${{ inputs.aot_run_id == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ needs.resolve.outputs.sha }}
@@ -203,19 +202,6 @@ jobs:
             --dir "${RUNNER_TEMP}/ohos-aot-dl" --clobber
           tar -xzf "${RUNNER_TEMP}/ohos-aot-dl/ohos-aot-${TARGET_SHA}.tar.gz" \
             -C "${RUNNER_TEMP}/ohos-aot" --strip-components=1
-
-      - name: Download ohos-aot from existing ohos-compile run
-        if: ${{ inputs.aot_run_id != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AOT_RUN_ID: ${{ inputs.aot_run_id }}
-          TARGET_SHA: ${{ needs.resolve.outputs.sha }}
-        run: |
-          mkdir -p "${RUNNER_TEMP}/ohos-aot"
-          gh run download "$AOT_RUN_ID" \
-            --repo "${{ github.repository }}" \
-            -n "ohos-aot-${TARGET_SHA}" \
-            -D "${RUNNER_TEMP}/ohos-aot"
 
       - name: Package and audit unsigned HAP (without companion pack)
         id: build
