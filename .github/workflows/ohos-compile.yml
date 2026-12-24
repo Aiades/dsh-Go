@@ -26,12 +26,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ohos-compile-${{ inputs.source_sha || github.ref }}
+  group: ohos-compile-${{ inputs.source_sha || github.ref }}-main15
   cancel-in-progress: true
 
 jobs:
   compile:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       FLUTTER_OHOS_TAG: 3.47.9-ohos-1.0.0
